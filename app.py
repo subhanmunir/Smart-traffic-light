@@ -1,0 +1,555 @@
+"""Tkinter desktop demo for the adaptive four-way signal controller."""
+
+import csv
+from copy import deepcopy
+import re
+import tkinter as tk
+from datetime import date, datetime, time
+from math import cos, pi, sin
+from pathlib import Path
+from random import Random
+from time import monotonic
+from tkinter import messagebox, ttk
+
+from controller import IntersectionState, TrafficController
+from traffic_data import DEFAULT_CSV, TrafficHistory
+from traffic_flow import ApproachTraffic
+
+
+BACKGROUND = "#0c1324"
+PANEL = "#19243c"
+BORDER = "#435675"
+BLUE = "#b6abff"
+TEXT = "#eff4ff"
+MUTED = "#b2c2dc"
+GREEN = "#5df0aa"
+RED = "#ff777d"
+YELLOW = "#ffd05c"
+SIGNAL_COLOURS = {"red": RED, "yellow": YELLOW, "green": GREEN}
+FONT = "Segoe UI Variable Display"
+CAR_RADIUS = 6.5
+FRAME_MS = 33
+# Stop-line position, travel direction, and upstream distance at the base map size.
+CAR_LANES = {
+    "north": tuple((x, 125, 0, 1, 125) for x in (425, 455, 485)),
+    "east": tuple((532, y, -1, 0, 288) for y in (224, 252)),
+    "south": tuple((x, 295, 0, -1, 125) for x in (335, 365, 395)),
+    "west": tuple((288, y, 1, 0, 288) for y in (168, 196)),
+}
+
+
+def rounded(canvas, x, y, right, bottom, radius, **style):
+    return canvas.create_polygon(
+        x + radius, y, right - radius, y, right, y, right, y + radius,
+        right, bottom - radius, right, bottom, right - radius, bottom,
+        x + radius, bottom, x, bottom, x, bottom - radius, x, y + radius, x, y,
+        smooth=True, splinesteps=16, outline='', **style,
+    )
+
+
+def button_surface(root, colour):
+    """Transparent rounded corners for stretchable ttk button backgrounds."""
+    image = tk.PhotoImage(master=root, width=29, height=29)
+    for y in range(29):
+        inset = round(14 - (196 - (y - 14) ** 2) ** 0.5)
+        image.put(colour, to=(inset, y, 29 - inset, y + 1))
+    return image
+
+
+def car_coordinates(path, distance: float, turns: bool) -> tuple[float, float]:
+    """Follow the inbound lane, a quarter-circle bend, then the outbound lane."""
+    x, y, dx, dy, _ = path
+    lateral = abs(y - 210) if dx else abs(x - 410)
+    if not turns or (not dx and lateral == 45):
+        return x + dx * distance, y + dy * distance
+
+    # Left-hand traffic: curb lanes turn left, centre-line lanes turn right.
+    left = lateral > 30
+    radius = 24 if left else 78
+    to_centre = abs(x - 410) if dx else abs(y - 210)
+    outer_lane, inner_lane = (75, 15) if dx else (42, 14)
+    bend_start = to_centre + (-outer_lane if left else inner_lane) - radius
+    if distance <= bend_start:
+        return x + dx * distance, y + dy * distance
+
+    travel = distance - bend_start
+    angle = min(travel / radius, pi / 2)
+    forward = bend_start + radius * sin(angle)
+    sideways = radius * (1 - cos(angle)) + max(0, travel - radius * pi / 2)
+    if not left:
+        sideways = -sideways
+    return x + dx * forward + dy * sideways, y + dy * forward - dx * sideways
+
+
+class IntersectionCanvas(tk.Canvas):
+    """Draw a plan view of the crossing and display the controller's signals."""
+
+    def __init__(self, parent: tk.Misc) -> None:
+        super().__init__(parent, background="#183344", highlightthickness=0, width=820, height=420)
+        self._state: IntersectionState | None = None
+        self._items: dict[str, tuple[int, int, int, int, int]] = {}
+        self._traffic = {direction: ApproachTraffic(len(lanes)) for direction, lanes in CAR_LANES.items()}
+        self._scale = 1.0
+        self._extra_x = self._extra_y = 0.0
+        self.bind("<Configure>", self._draw)
+
+    def _draw(self, event: tk.Event) -> None:
+        self.delete("all")
+        self._items.clear()
+        scale = min(event.width / 820, event.height / 420)
+        digit_size = -round(38 * scale)
+        extra_x = (event.width / scale - 820) / 2
+        extra_y = (event.height / scale - 420) / 2
+        self._scale, self._extra_x, self._extra_y = scale, extra_x, extra_y
+        road = "#293751"
+        curb = "#58748c"
+        marking = "#8798ae"
+        self.create_rectangle(-extra_x, 142, 820 + extra_x, 278, fill="#2c5062", outline="")
+        self.create_rectangle(308, -extra_y, 512, 420 + extra_y, fill="#2c5062", outline="")
+        self.create_rectangle(-extra_x, 150, 820 + extra_x, 270, fill=curb, outline="")
+        self.create_rectangle(316, -extra_y, 504, 420 + extra_y, fill=curb, outline="")
+        self.create_rectangle(-extra_x, 154, 820 + extra_x, 266, fill=road, outline="")
+        self.create_rectangle(320, -extra_y, 500, 420 + extra_y, fill=road, outline="")
+
+        # Round off the four pavement corners.
+        for x, sx in ((320, -1), (500, 1)):
+            for y, sy in ((154, -1), (266, 1)):
+                cx, cy = x + sx * 26, y + sy * 26
+                self.create_rectangle(x, y, cx, cy, fill=road, outline="")
+                for radius, tint in ((26, curb), (22, "#2c5062"), (14, "#183344")):
+                    points = [cx, cy]
+                    for step in range(17):
+                        angle = step * pi / 32
+                        points.extend((cx - sx * radius * cos(angle), cy - sy * radius * sin(angle)))
+                    self.create_polygon(points, fill=tint, outline='')
+
+        centre_line = "#b29e79"
+        for start, end in ((-extra_x, 297), (523, 820 + extra_x)):
+            self.create_line(start, 210, end, 210, fill=centre_line, width=2)
+            for y in (182, 238):
+                self.create_line(start, y, end, y, fill=marking, dash=(8, 8))
+        for start, end in ((-extra_y, 132), (288, 420 + extra_y)):
+            self.create_line(410, start, 410, end, fill=centre_line, width=2)
+            for x in (350, 380, 440, 470):
+                self.create_line(x, start, x, end, fill=marking, dash=(8, 8))
+
+        for y in range(160, 266, 12):
+            for x in (300, 509):
+                self.create_rectangle(x, y, x + 11, y + 7, fill=marking, outline="")
+        for x in range(325, 500, 14):
+            for y in (136, 273):
+                self.create_rectangle(x, y, x + 7, y + 11, fill=marking, outline="")
+
+        # Arrows indicate the inbound lanes for each approach.
+        for lanes in CAR_LANES.values():
+            for x, y, dx, dy, _ in lanes:
+                self.create_line(x - 40 * dx, y - 40 * dy, x - 20 * dx, y - 20 * dy,
+                                 fill=marking, arrow="last", arrowshape=(5, 8, 4))
+        # Each connector ends in a stop bar spanning only the incoming lanes.
+        groups = (
+            ("north", 592, 58, "↓", (522, 58, 508, 58, 508, 133, 412, 133)),
+            ("east", 650, 333, "←", (650, 289, 650, 276, 524, 276, 524, 212)),
+            ("south", 228, 362, "↑", (298, 362, 312, 362, 312, 287, 408, 287)),
+            ("west", 170, 87, "→", (170, 131, 170, 144, 296, 144, 296, 208)),
+        )
+        for direction, x, y, arrow, connector in groups:
+            self.create_line(*connector, width=max(4, 7 * scale), fill="#24334c", joinstyle="round")
+            self.create_line(*connector, width=max(2, 4 * scale), tags=f"link_{direction}")
+            rounded(self, x - 68, y - 39, x + 72, y + 49, 18, fill="#102638")
+            card = rounded(self, x - 70, y - 44, x + 70, y + 44, 18, fill="#101b32", width=2)
+            self.create_text(x, y - 28, text=f"{arrow} From {direction.title()}", fill="#edf3ff",
+                             font=(FONT, -round(max(10, 17 * scale)), "bold"))
+            rounded(self, x - 40, y - 14, x - 14, y + 36, 12, fill="#0d1728")
+            red = self.create_oval(x - 33, y - 10, x - 21, y + 2, outline="")
+            yellow = self.create_oval(x - 33, y + 5, x - 21, y + 17, outline="")
+            green = self.create_oval(x - 33, y + 20, x - 21, y + 32, outline="")
+            digits = self.create_text(x + 26, y + 11, font=(FONT, digit_size, "bold"))
+            self._items[direction] = red, yellow, green, digits, card
+
+        self.scale("all", 0, 0, scale, scale)
+        self.move("all", (event.width - 820 * scale) / 2, (event.height - 420 * scale) / 2)
+        # Mask the outer corners after scaling so their radius stays constant.
+        for x, sx in ((0, 1), (event.width, -1)):
+            for y, sy in ((0, 1), (event.height, -1)):
+                points = [x, y]
+                for i in range(17):
+                    angle = i * pi / 32
+                    points.extend((x + sx * 20 * (1 - cos(angle)),
+                                   y + sy * 20 * (1 - sin(angle))))
+                self.create_polygon(points, fill=BACKGROUND, outline="")
+        self._paint_signals()
+        self.paint_cars()
+
+    def reset_traffic(self, state: IntersectionState) -> None:
+        rng = Random(42)  # Keep the same scenario repeatable for the classroom demo.
+        self._traffic = {
+            direction: ApproachTraffic(len(lanes), int(state.signals[direction].expected_arrivals + 0.5), rng=rng)
+            for direction, lanes in CAR_LANES.items()
+        }
+        self.paint_cars()
+
+    def advance_traffic(self, seconds: float, state: IntersectionState) -> None:
+        if seconds <= 0:
+            return
+
+        for direction, lanes in CAR_LANES.items():
+            # Lanes on the same approach have the same length.
+            _, _, dx, _, upstream = lanes[0]
+            extension = self._extra_x if dx else self._extra_y
+            # Allow a turn onto the longer road to finish beyond the canvas edge.
+            exit_distance = max(410 + self._extra_x, 210 + self._extra_y) + 220
+            signal = state.signals[direction]
+            self._traffic[direction].advance(
+                seconds, signal.expected_arrivals, signal.colour == "green",
+                -upstream - extension - CAR_RADIUS, exit_distance,
+            )
+
+    def paint_cars(self) -> None:
+        self.delete("car")
+        radius = CAR_RADIUS * self._scale
+        for direction, paths in CAR_LANES.items():
+            for path, lane in zip(paths, self._traffic[direction].lanes):
+                for car in lane.cars:
+                    road_x, road_y = car_coordinates(path, car.position, car.turns)
+                    x = (road_x + self._extra_x) * self._scale
+                    y = (road_y + self._extra_y) * self._scale
+                    self.create_oval(x - radius, y - radius, x + radius, y + radius,
+                                     fill="#8bd9ff", outline="#142b3b", tags="car")
+
+    def show_state(self, state: IntersectionState) -> None:
+        self._state = state
+        self._paint_signals()
+
+    def _paint_signals(self) -> None:
+        for direction, (red, yellow, green, digits, card) in self._items.items():
+            signal = self._state.signals[direction] if self._state else None
+            colour = signal.colour if signal else None
+            self.itemconfigure(red, fill=RED if colour == "red" else "#543238")
+            self.itemconfigure(yellow, fill=YELLOW if colour == "yellow" else "#594c2f")
+            self.itemconfigure(green, fill=GREEN if colour == "green" else "#264a3d")
+            self.itemconfigure(digits, text=str(signal.countdown) if signal else "",
+                               fill=SIGNAL_COLOURS[colour] if colour else MUTED)
+            accent = SIGNAL_COLOURS.get(colour, "#52657d")
+            self.itemconfigure(card, outline=accent)
+            self.itemconfigure(f"link_{direction}", fill=accent)
+
+
+class TrafficSimulator(ttk.Frame):
+    def __init__(self, root: tk.Tk, csv_path: Path = DEFAULT_CSV) -> None:
+        self._history = TrafficHistory(csv_path)
+        with csv_path.open(encoding="utf-8", newline="") as csv_file:
+            dates = sorted({date.fromisoformat(row["date"]) for row in csv.DictReader(csv_file)})
+        if not dates:
+            raise ValueError("The traffic data file has no dates.")
+        self._dates = {day.strftime("%A, %d %B %Y"): day for day in dates}
+        self._controller: TrafficController | None = None
+        self._timer: str | None = None
+        self._last_frame = self._second_progress = 0.0
+
+        root.title("Traffic Signal Simulator")
+        root.configure(background=BACKGROUND)
+        root.geometry("1080x690")
+        root.minsize(720, 640)
+
+        style = ttk.Style(root)
+        style.theme_use("clam")
+        style.configure("Simulator.TFrame", background=BACKGROUND)
+        self._surfaces = []
+        for name, normal, hover, foreground in (
+            ("Start.TButton", BLUE, "#d1caff", BACKGROUND),
+            ("Running.Start.TButton", "#85d5ff", "#ade3ff", BACKGROUND),
+            ("Action.TButton", "#303457", "#434674", BLUE),
+        ):
+            faces = [button_surface(root, colour) for colour in (normal, hover, "#25324b")]
+            self._surfaces.extend(faces)
+            element = name + ".surface"
+            style.element_create(element, "image", faces[0], ("disabled", faces[2]),
+                                 ("active", faces[1]), border=14, padding=(10, 9), sticky="nsew")
+            style.layout(name, [(element, {"sticky": "nsew", "children": [
+                ("Button.focus", {"children": [("Button.label", {"sticky": "nsew"})]})
+            ]})])
+            style.configure(name, foreground=foreground, background=PANEL if name == "Action.TButton" else BACKGROUND,
+                            font=(FONT, 10, "bold"), anchor="center")
+            style.map(name, foreground=[("disabled", MUTED)], background=[("disabled", PANEL), ("active", PANEL)])
+        for widget_style in ("TEntry", "TCombobox"):
+            style.configure(widget_style, padding=(8, 6), foreground=TEXT, fieldbackground=BACKGROUND,
+                            background=PANEL, bordercolor=BORDER, lightcolor=BACKGROUND, darkcolor=BACKGROUND,
+                            insertcolor=TEXT, arrowcolor=TEXT)
+            style.map(widget_style, fieldbackground=[("readonly", BACKGROUND)],
+                      foreground=[("readonly", TEXT)], bordercolor=[("focus", BLUE)])
+        root.option_add("*TCombobox*Listbox.background", BACKGROUND)
+        root.option_add("*TCombobox*Listbox.foreground", TEXT)
+        root.option_add("*TCombobox*Listbox.selectBackground", "#434674")
+        root.option_add("*TCombobox*Listbox.selectForeground", TEXT)
+        super().__init__(root, style="Simulator.TFrame", padding=(20, 16))
+        self.pack(fill="both", expand=True)
+
+        header = tk.Frame(self, background=BACKGROUND)
+        header.pack(fill="x")
+        self._clock = tk.StringVar(self, "--:--:--")
+        self._traffic_pattern = tk.StringVar(self, "Traffic simulator")
+        self._reason = tk.StringVar(self, "Choose a date and time, then press Start.")
+        icon = tk.Canvas(header, width=42, height=42, bg=BACKGROUND, highlightthickness=0)
+        icon.pack(side="left", padx=(0, 10))
+        rounded(icon, 0, 0, 42, 42, 14, fill=BLUE)
+        for x, height in ((11, 10), (21, 24), (31, 16)):
+            icon.create_line(x, 21-height/2, x, 21+height/2, width=4, capstyle="round", fill=BACKGROUND)
+        self._headline = tk.Label(header, textvariable=self._traffic_pattern, bg=BACKGROUND,
+                                  fg=TEXT, font=(FONT, 20, "bold"), anchor="w")
+        self._headline.pack(side="left")
+        self._clock_label = tk.Label(header, textvariable=self._clock, bg=BACKGROUND,
+                                     fg=BLUE, font=("Consolas", 13, "bold"))
+        self._clock_label.pack(side="right")
+        self._reason_label = tk.Label(self, textvariable=self._reason, bg=BACKGROUND, fg=MUTED,
+                                      font=(FONT, 12), justify="left", anchor="w")
+        self._reason_label.pack(fill="x", pady=(5, 14))
+        self._reason_label.bind("<Configure>",
+                                lambda event: self._reason_label.configure(wraplength=max(1, event.width - 6)))
+
+        self._setup = tk.Frame(self, bg=BACKGROUND)
+        self._setup.pack(side="bottom", fill="x", pady=(12, 0))
+        controls = tk.Frame(self._setup, bg=BACKGROUND)
+        controls.pack(fill="x")
+        controls.columnconfigure(1, weight=1)
+        self._date = tk.StringVar(self, next(iter(self._dates)))
+        self._time = tk.StringVar(self, "07:45")
+        for column, title in ((0, "Date"), (2, "HH:MM")):
+            tk.Label(controls, text=title, bg=BACKGROUND, fg=MUTED, font=(FONT, 10)).grid(
+                row=0, column=column, padx=(0, 6))
+        self.date_dropdown = ttk.Combobox(controls, textvariable=self._date, values=tuple(self._dates),
+                                          state="readonly", font=(FONT, 10), width=26)
+        self.date_dropdown.grid(row=0, column=1, sticky="ew", padx=(0, 12))
+        self.time_entry = ttk.Entry(controls, textvariable=self._time, font=("Consolas", 11), width=6)
+        self.time_entry.grid(row=0, column=3, padx=(0, 10))
+        self.time_entry.bind("<Return>", self.start)
+        self.start_button = ttk.Button(controls, text="Start", style="Start.TButton", width=8, command=self.start)
+        self.start_button.grid(row=0, column=4)
+        self._error = tk.StringVar(self)
+        self._feedback = tk.Label(self._setup, textvariable=self._error, bg=BACKGROUND, fg=TEXT)
+
+        map_panel = tk.Frame(self, background=BACKGROUND)
+        map_panel.pack(fill="both", expand=True)
+        sidebar = tk.Frame(map_panel, background=PANEL, padx=12, pady=12)
+        sidebar.pack(side="right", fill="y", padx=(12, 0))
+        self._presenting = False
+        self._present = ttk.Button(sidebar, text="Present  F11", style="Action.TButton",
+                                   command=self._toggle_presentation)
+        self._present.pack(side="bottom", fill="x", pady=(10, 0))
+        root.bind("<F11>", self._toggle_presentation)
+        root.bind("<Escape>", lambda event: self._presenting and self._toggle_presentation())
+        self._progress = tk.StringVar(self, "—")
+        self.next_cycle_button = ttk.Button(sidebar, text="+ Next cycle", style="Action.TButton", state="disabled",
+                                            command=lambda: self._seek(self._cycle_length))
+        self.next_cycle_button.pack(side="bottom", fill="x")
+        tk.Label(sidebar, text="Cycle", bg=PANEL, fg=TEXT, font=(FONT, 15, "bold")).pack(anchor="w")
+        tk.Label(sidebar, textvariable=self._progress, bg=PANEL, fg=MUTED, font=(FONT, 11)).pack(anchor="w")
+        self.slider = tk.Canvas(sidebar, width=128, height=1, bg=PANEL, highlightthickness=0,
+                                takefocus=True, cursor="hand2")
+        self.slider.pack(fill="both", expand=True, pady=12)
+        self._green_starts = {}
+        self.slider.bind("<Configure>", self._draw_markers)
+        self.slider.bind("<B1-Motion>", self._scrub)
+        self.slider.bind("<Up>", lambda event: self._step_slider(1))
+        self.slider.bind("<Down>", lambda event: self._step_slider(-1))
+        self._dragging = False
+        self.slider.bind("<ButtonPress-1>", self._begin_drag)
+        self.slider.bind("<ButtonRelease-1>", self._end_drag)
+        self.canvas = IntersectionCanvas(map_panel)
+        self.canvas.pack(fill="both", expand=True)
+        root.protocol("WM_DELETE_WINDOW", self._close)
+        self._date.trace_add("write", self._preview)
+        self._time.trace_add("write", self._preview)
+        self._preview()
+
+    def _preview(self, *_):
+        if self._controller or not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", self._time.get()):
+            return
+        when = datetime.combine(self._dates[self._date.get()], time.fromisoformat(self._time.get()))
+        state = TrafficController(when, self._history).snapshot()
+        self.canvas.reset_traffic(state)
+        self._begin_cycle(state)
+        self.next_cycle_button.configure(state="disabled")
+        self._display(state)
+
+    def _toggle_presentation(self, event=None) -> None:
+        if self._controller is None:
+            self.start()
+            if self._controller is None:
+                return
+        self._presenting = not self._presenting
+        root = self.winfo_toplevel()
+        root.attributes("-fullscreen", self._presenting)
+        if self._presenting:
+            self._setup.pack_forget()
+            self.canvas.focus_set()
+        else:
+            self._setup.pack(side="bottom", fill="x", pady=(12, 0), before=self.canvas.master)
+        large = self._presenting and root.winfo_screenwidth() >= 1000
+        self._headline.configure(font=(FONT, 28 if large else 20, "bold"))
+        self._reason_label.configure(font=(FONT, 16 if large else 12))
+        self._clock_label.configure(font=("Consolas", 18 if large else 13, "bold"))
+        self._present.configure(text="Exit  Esc" if self._presenting else "Present  F11")
+
+    def start(self, event: tk.Event | None = None) -> None:
+        time_text = self._time.get().strip()
+        if not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", time_text):
+            self._error.set("Enter a 24-hour time in HH:MM format, such as 07:45.")
+            self._feedback.pack(anchor="w")
+            self.time_entry.focus_set()
+            return
+
+        start_time = datetime.combine(self._dates[self._date.get()], time.fromisoformat(time_text))
+        self._controller = TrafficController(start_time, self._history)
+        if self._timer is not None:
+            self.after_cancel(self._timer)
+        self._feedback.pack_forget()
+        self._error.set("")
+        state = self._controller.snapshot()
+        self.canvas.reset_traffic(state)
+        self._begin_cycle(state)
+        self._display(state)
+        self._last_frame = monotonic()
+        self._second_progress = 0.0
+        self._timer = self.after(FRAME_MS, self._tick)
+        self.start_button.configure(text="Running", style="Running.Start.TButton")
+
+    def _begin_cycle(self, state: IntersectionState) -> None:
+        self._cycle_length = int((state.cycle_ends_at - state.cycle_started_at).total_seconds())
+        self._checkpoints = [deepcopy(self.canvas._traffic)]
+        self.next_cycle_button.configure(state="normal")
+        # At cycle start, each red countdown gives the exact offset of its green.
+        self._green_starts = {
+            direction: 0 if signal.colour == "green" else signal.countdown
+            for direction, signal in state.signals.items()
+        }
+
+    def _draw_markers(self, event=None) -> None:
+        track = self.slider
+        track.delete("all")
+        if not self._green_starts:
+            return
+        bottom = max(19, track.winfo_height() - 18)
+        step = (bottom - 18) / (self._cycle_length - 1)
+        handle = bottom - self._position * step
+        track.create_line(14, 18, 14, bottom, width=6, fill="#435675", capstyle="round")
+        track.create_line(14, handle, 14, bottom, width=6, fill=BLUE, capstyle="round")
+        for direction, second in self._green_starts.items():
+            y = bottom - second * step
+            active = self._state.signals[direction].colour != "red"
+            colour = BLUE if active else MUTED
+            if active:
+                rounded(track, 34, y-15, 126, y+15, 12, fill="#303457")
+            track.create_line(14, y, 29, y, fill=colour, width=2)
+            track.create_text(44, y, text=direction.title(), anchor="w",
+                              fill=colour, font=(FONT, 11, "bold" if active else "normal"))
+        track.create_oval(5, handle-9, 23, handle+9, fill=BACKGROUND, outline=BLUE, width=3)
+
+    def _step_slider(self, step):
+        if self._controller:
+            self._seek(max(0, min(self._cycle_length - 1, self._position + step)))
+
+    def _scrub(self, event):
+        if not self._dragging:
+            return
+        bottom = max(19, self.slider.winfo_height() - 18)
+        fraction = max(0, min(1, (bottom - event.y) / (bottom - 18)))
+        self._seek(round(fraction * (self._cycle_length - 1)))
+
+    def _begin_drag(self, event) -> None:
+        if self._controller is None:
+            return
+        self.slider.focus_set()
+        if event.x >= 34:
+            bottom = max(19, self.slider.winfo_height() - 18)
+            for second in self._green_starts.values():
+                y = bottom - second * (bottom - 18) / (self._cycle_length - 1)
+                if abs(event.y - y) <= 15:
+                    self._seek(second)
+                    return
+        self._dragging = True
+        self._scrub(event)
+
+    def _end_drag(self, event) -> None:
+        self._scrub(event)
+        self._last_frame = monotonic()
+        self._dragging = False
+
+    def _seek(self, value) -> None:
+        target = int(value)
+        if self._controller is None or target == self._position:
+            return
+        start = self._controller.snapshot().cycle_started_at
+        self._controller = TrafficController(start, self._history)
+        saved = min(target, len(self._checkpoints) - 1)
+        state = self._controller.advance(saved)
+        self.canvas._traffic = deepcopy(self._checkpoints[saved])
+        # Simulate unseen seconds without drawing intermediate frames.
+        for _ in range(saved, target):
+            for frame in range(30):
+                self.canvas.advance_traffic(1 / 30, state)
+            if target < self._cycle_length:
+                self._checkpoints.append(deepcopy(self.canvas._traffic))
+            state = self._controller.advance()
+        if target == self._cycle_length:
+            self._begin_cycle(state)
+        self._display(state)
+        self.canvas.paint_cars()
+        self._second_progress = 0.0
+        self._last_frame = monotonic()
+
+    def _tick(self) -> None:
+        if self._dragging:
+            self._timer = self.after(FRAME_MS, self._tick)
+            return
+        now = monotonic()
+        # Keep the window responsive if the computer was suspended between frames.
+        elapsed = min(now - self._last_frame, 1.0)
+        self._last_frame = now
+        until_next_second = 1 - self._second_progress
+        if elapsed >= until_next_second:
+            self.canvas.advance_traffic(until_next_second, self._state)
+            state = self._controller.advance()
+            if state.cycle_started_at != self._state.cycle_started_at:
+                self._begin_cycle(state)
+            elif self._position + 1 < len(self._checkpoints):
+                self.canvas._traffic = deepcopy(self._checkpoints[self._position + 1])
+            else:
+                self._checkpoints.append(deepcopy(self.canvas._traffic))
+            self._display(state)
+            elapsed -= until_next_second
+            self._second_progress = 0.0
+
+        self.canvas.advance_traffic(elapsed, self._state)
+        self._second_progress += elapsed
+        self.canvas.paint_cars()
+        self._timer = self.after(FRAME_MS, self._tick)
+
+    def _display(self, state: IntersectionState) -> None:
+        self._state = state
+        self._position = int((state.simulated_time - state.cycle_started_at).total_seconds())
+        self._progress.set(f"{self._position} / {self._cycle_length} s")
+        self._clock.set(state.simulated_time.strftime("%a %d %b %H:%M:%S"))
+        self._traffic_pattern.set(state.traffic_context)
+        self._reason.set(state.timing_explanation)
+        self._draw_markers()
+        self.canvas.show_state(state)
+
+    def _close(self) -> None:
+        if self._timer is not None:
+            self.after_cancel(self._timer)
+        self.winfo_toplevel().destroy()
+
+
+def main() -> None:
+    root = tk.Tk()
+    try:
+        TrafficSimulator(root)
+    except (OSError, ValueError, KeyError) as error:
+        messagebox.showerror("Traffic Signal Simulator", f"Could not load traffic data.\n\n{error}", parent=root)
+        root.destroy()
+        return
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
