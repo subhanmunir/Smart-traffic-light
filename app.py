@@ -12,7 +12,7 @@ from time import monotonic
 from tkinter import messagebox, ttk
 
 from controller import IntersectionState, TrafficController
-from traffic_data import DEFAULT_CSV, TrafficHistory
+from traffic_data import DEFAULT_CSV, TRAFFIC_ZONES, TrafficHistory
 from traffic_flow import ApproachTraffic
 
 
@@ -129,7 +129,9 @@ class IntersectionCanvas(tk.Canvas):
             for y in (182, 238):
                 self.create_line(start, y, end, y, fill=marking, dash=(8, 8))
         for start, end in ((-extra_y, 132), (288, 420 + extra_y)):
-            self.create_line(410, start, 410, end, fill=centre_line, width=2)
+            self.create_rectangle(404, start, 416, end, fill="#435a5a", outline="")
+            for x in (403, 417):
+                self.create_line(x, start, x, end, fill=centre_line, width=2)
             for x in (350, 380, 440, 470):
                 self.create_line(x, start, x, end, fill=marking, dash=(8, 8))
 
@@ -140,6 +142,8 @@ class IntersectionCanvas(tk.Canvas):
             for y in (136, 273):
                 self.create_rectangle(x, y, x + 7, y + 11, fill=marking, outline="")
 
+        self._draw_zones(scale)
+
         # Arrows indicate the inbound lanes for each approach.
         for lanes in CAR_LANES.values():
             for x, y, dx, dy, _ in lanes:
@@ -148,9 +152,9 @@ class IntersectionCanvas(tk.Canvas):
         # Each connector ends in a stop bar spanning only the incoming lanes.
         groups = (
             ("north", 592, 58, "↓", (522, 58, 508, 58, 508, 133, 412, 133)),
-            ("east", 650, 333, "←", (650, 289, 650, 276, 524, 276, 524, 212)),
+            ("east", 700, 333, "←", (700, 289, 700, 276, 524, 276, 524, 212)),
             ("south", 228, 362, "↑", (298, 362, 312, 362, 312, 287, 408, 287)),
-            ("west", 170, 87, "→", (170, 131, 170, 144, 296, 144, 296, 208)),
+            ("west", 103, 87, "→", (103, 131, 103, 144, 296, 144, 296, 208)),
         )
         for direction, x, y, arrow, connector in groups:
             self.create_line(*connector, width=max(4, 7 * scale), fill="#24334c", joinstyle="round")
@@ -179,6 +183,48 @@ class IntersectionCanvas(tk.Canvas):
                 self.create_polygon(points, fill=BACKGROUND, outline="")
         self._paint_signals()
         self.paint_cars()
+
+    def _draw_zones(self, scale: float) -> None:
+        label_font = (FONT, -round(max(10, 15 * scale)), "bold")
+
+        # School grounds beside the north approach, with a walk to the crossing.
+        self.create_line(281, 103, 281, 134, 321, 134, fill="#bbad76", width=5)
+        rounded(self, 185, 15, 303, 119, 12, fill="#304e49")
+        self.create_text(244, 32, text=TRAFFIC_ZONES["north"], fill="#ffdfa0", font=label_font)
+        self.create_rectangle(202, 63, 274, 98, fill="#d4ad70", outline="")
+        self.create_polygon(196, 64, 238, 46, 280, 64, fill="#b0774f", outline="")
+        self.create_rectangle(231, 76, 245, 98, fill="#53463f", outline="")
+        for x in (210, 254):
+            self.create_rectangle(x, 74, x + 12, 84, fill="#597383", outline="")
+        self.create_line(238, 101, 281, 101, 281, 119, fill="#bbad76", width=4)
+
+        # Shops and parking just off the east approach.
+        self.create_rectangle(737, 106, 754, 150, fill="#506278", outline="")
+        rounded(self, 673, 15, 808, 127, 12, fill="#30465a")
+        self.create_text(740, 32, text=TRAFFIC_ZONES["east"], fill="#9de0ff", font=label_font)
+        self.create_rectangle(690, 48, 789, 82, fill="#8d7597", outline="")
+        for x in (692, 725, 758):
+            self.create_rectangle(x, 57, x + 28, 76, fill="#c4c4d9", outline="")
+            self.create_rectangle(x, 53, x + 28, 59, fill="#cc8b83", outline="")
+        self.create_rectangle(691, 87, 790, 119, fill="#46566a", outline="")
+        for x in (702, 717, 768, 783):
+            self.create_line(x, 91, x, 110, fill="#94a7b9")
+
+        # Homes face the local road feeding the west approach.
+        self.create_rectangle(71, 270, 83, 328, fill="#506278", outline="")
+        rounded(self, 15, 300, 149, 407, 12, fill="#2f5049")
+        self.create_text(82, 390, text=TRAFFIC_ZONES["west"], fill="#b5efc9", font=label_font)
+        self.create_line(77, 300, 77, 328, 124, 328, fill="#819081", width=4)
+        for x, y in ((28, 352), (64, 363), (108, 352)):
+            self.create_rectangle(x, y - 8, x + 23, y + 11, fill="#d2bd9c", outline="")
+            self.create_polygon(x - 3, y - 6, x + 11, y - 18, x + 26, y - 6,
+                                fill="#a76c68", outline="")
+            self.create_rectangle(x + 9, y + 2, x + 15, y + 11, fill="#696177", outline="")
+
+        # The divided north–south road carries through traffic from the south.
+        self.create_line(509, 372, 533, 372, fill="#6d9b93", width=3)
+        rounded(self, 520, 354, 625, 386, 7, fill="#285654")
+        self.create_text(572, 370, text=TRAFFIC_ZONES["south"], fill="#dbfbec", font=label_font)
 
     def reset_traffic(self, state: IntersectionState) -> None:
         rng = Random(42)  # Keep the same scenario repeatable for the classroom demo.
@@ -243,6 +289,7 @@ class TrafficSimulator(ttk.Frame):
             raise ValueError("The traffic data file has no dates.")
         self._dates = {day.strftime("%A, %d %B %Y"): day for day in dates}
         self._controller: TrafficController | None = None
+        self._start_settings: tuple[str, str] | None = None
         self._timer: str | None = None
         self._last_frame = self._second_progress = 0.0
 
@@ -357,14 +404,24 @@ class TrafficSimulator(ttk.Frame):
         self.canvas = IntersectionCanvas(map_panel)
         self.canvas.pack(fill="both", expand=True)
         root.protocol("WM_DELETE_WINDOW", self._close)
-        self._date.trace_add("write", self._preview)
-        self._time.trace_add("write", self._preview)
-        self._preview()
+        self._date.trace_add("write", self._settings_changed)
+        self._time.trace_add("write", self._settings_changed)
+        self._settings_changed()
 
-    def _preview(self, *_):
-        if self._controller or not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", self._time.get()):
+    def _settings_changed(self, *_) -> None:
+        selected_date, time_text = self._date.get(), self._time.get().strip()
+        if self._error.get():
+            self._feedback.pack_forget()
+            self._error.set("")
+        if self._start_settings is not None:
+            if (selected_date, time_text) == self._start_settings:
+                self.start_button.configure(text="Running", style="Running.Start.TButton", state="disabled")
+            else:
+                self.start_button.configure(text="Reset", style="Start.TButton", state="normal")
             return
-        when = datetime.combine(self._dates[self._date.get()], time.fromisoformat(self._time.get()))
+        if not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", time_text):
+            return
+        when = datetime.combine(self._dates[selected_date], time.fromisoformat(time_text))
         state = TrafficController(when, self._history).snapshot()
         self.canvas.reset_traffic(state)
         self._begin_cycle(state)
@@ -391,14 +448,16 @@ class TrafficSimulator(ttk.Frame):
         self._present.configure(text="Exit  Esc" if self._presenting else "Present  F11")
 
     def start(self, event: tk.Event | None = None) -> None:
-        time_text = self._time.get().strip()
+        selected_date, time_text = self._date.get(), self._time.get().strip()
+        if (selected_date, time_text) == self._start_settings:
+            return
         if not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", time_text):
             self._error.set("Enter a 24-hour time in HH:MM format, such as 07:45.")
             self._feedback.pack(anchor="w")
             self.time_entry.focus_set()
             return
 
-        start_time = datetime.combine(self._dates[self._date.get()], time.fromisoformat(time_text))
+        start_time = datetime.combine(self._dates[selected_date], time.fromisoformat(time_text))
         self._controller = TrafficController(start_time, self._history)
         if self._timer is not None:
             self.after_cancel(self._timer)
@@ -411,7 +470,8 @@ class TrafficSimulator(ttk.Frame):
         self._last_frame = monotonic()
         self._second_progress = 0.0
         self._timer = self.after(FRAME_MS, self._tick)
-        self.start_button.configure(text="Running", style="Running.Start.TButton")
+        self._start_settings = selected_date, time_text
+        self._settings_changed()
 
     def _begin_cycle(self, state: IntersectionState) -> None:
         self._cycle_length = int((state.cycle_ends_at - state.cycle_started_at).total_seconds())

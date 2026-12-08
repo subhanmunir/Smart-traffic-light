@@ -10,6 +10,12 @@ from tempfile import NamedTemporaryFile
 
 
 DIRECTIONS = ("north", "east", "south", "west")
+TRAFFIC_ZONES = {
+    "north": "School Zone",
+    "east": "Commercial Zone",
+    "south": "Main Highway",
+    "west": "Residential Area",
+}
 DEFAULT_CSV = Path(__file__).resolve().with_name("traffic_data.csv")
 DEFAULT_START_DATE = date(2026, 11, 2)
 DEFAULT_SEED = 42
@@ -28,22 +34,24 @@ class _TrafficPeak:
     extra_arrivals: tuple[int, int, int, int]
 
 
-# Times are minutes after midnight. Arrival counts follow DIRECTIONS order.
+# Times are minutes after midnight. Extra arrivals are ordered school,
+# commercial, highway, and residential, matching DIRECTIONS.
 _PEAKS = (
-    _TrafficPeak("School drop-off", WEEKDAYS, 7 * 60, 7 * 60 + 45, 9 * 60, (20, 8, 4, 2)),
-    _TrafficPeak("Office morning commute", WEEKDAYS, 9 * 60, 9 * 60 + 30, 11 * 60, (6, 21, 8, 4)),
-    _TrafficPeak("School pickup", WEEKDAYS, 13 * 60, 14 * 60 + 30, 16 * 60, (17, 5, 8, 3)),
-    _TrafficPeak("Office evening commute", WEEKDAYS, 16 * 60, 17 * 60 + 30, 19 * 60, (5, 20, 9, 6)),
-    _TrafficPeak("Market traffic", range(6), 19 * 60, 20 * 60, 22 * 60, (4, 8, 19, 5)),
-    _TrafficPeak("Sunday sports event", range(6, 7), 15 * 60, 16 * 60 + 30, 18 * 60, (7, 5, 10, 23)),
+    _TrafficPeak("Residential morning commute", WEEKDAYS, 6 * 60, 6 * 60 + 45, 7 * 60 + 15, (2, 3, 7, 20)),
+    _TrafficPeak("School drop-off", WEEKDAYS, 7 * 60 + 15, 7 * 60 + 45, 9 * 60, (24, 5, 6, 8)),
+    _TrafficPeak("Office morning commute", WEEKDAYS, 9 * 60, 9 * 60 + 30, 11 * 60, (3, 21, 8, 5)),
+    _TrafficPeak("School pickup", WEEKDAYS, 13 * 60, 14 * 60 + 30, 16 * 60, (22, 5, 6, 8)),
+    _TrafficPeak("Highway evening rush", WEEKDAYS, 16 * 60, 17 * 60 + 30, 18 * 60 + 15, (3, 10, 21, 9)),
+    _TrafficPeak("Residential evening trips", WEEKDAYS, 18 * 60 + 15, 18 * 60 + 40, 19 * 60, (1, 6, 7, 19)),
+    _TrafficPeak("Commercial evening shopping", range(7), 19 * 60, 20 * 60, 22 * 60, (1, 22, 6, 8)),
 )
 
 
 def _arrival_rates(weekday: int, minute: int) -> tuple[str, tuple[float, ...]]:
     if minute < 6 * 60 or minute >= 23 * 60:
-        return "Overnight traffic", (1.1, 1.4, 1.0, 0.9)
+        return "Overnight traffic", (0.5, 1.2, 4.5, 1.5)
 
-    baseline = (2, 3, 2, 2)
+    baseline = (2, 5, 11, 4)
     for peak in _PEAKS:
         if weekday in peak.weekdays and peak.start <= minute < peak.end:
             # Traffic builds toward the peak and tapers afterward.

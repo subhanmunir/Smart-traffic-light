@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 from operator import index
 from typing import Literal
 
-from traffic_data import DIRECTIONS, TrafficHistory
+from traffic_data import DIRECTIONS, TRAFFIC_ZONES, TrafficHistory
 
 
 MIN_GREEN_SECONDS = 15
@@ -93,7 +93,7 @@ class TrafficController:
         if peak == 0:
             timing_explanation = f"No arrivals are expected, so each approach gets {MIN_GREEN_SECONDS} seconds of green."
         else:
-            leaders = [direction.title() for direction, demand in arrivals.items() if demand == peak]
+            leaders = [TRAFFIC_ZONES[direction] for direction, demand in arrivals.items() if demand == peak]
             longest_green = MIN_GREEN_SECONDS + round(extra_green)
             if len(leaders) == 1:
                 subject = f"{leaders[0]} gets"
