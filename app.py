@@ -12,8 +12,8 @@ from time import monotonic
 from tkinter import messagebox, ttk
 
 from controller import IntersectionState, TrafficController
-from traffic_data import DEFAULT_CSV, TRAFFIC_ZONES, TrafficHistory
-from traffic_flow import ApproachTraffic
+from traffic_data import DEFAULT_CSV, DESTINATIONS, TrafficHistory, destination_totals, zone_name
+from traffic_flow import CAR_SPACING, MAX_CAR_SPEED, MIN_CAR_SPEED, NO_TRIPS, ApproachTraffic, Bypass
 
 
 BACKGROUND = "#0c1324"
@@ -26,6 +26,8 @@ GREEN = "#5df0aa"
 RED = "#ff777d"
 YELLOW = "#ffd05c"
 SIGNAL_COLOURS = {"red": RED, "yellow": YELLOW, "green": GREEN}
+DESTINATION_COLOURS = {"north": "#ffda8b", "east": "#8bd9ff", "south": "#c4b4ff", "west": "#99e7bc"}
+DESTINATION_ARROWS = {"north": "↑", "east": "→", "south": "↓", "west": "←"}
 FONT = "Segoe UI Variable Display"
 CAR_RADIUS = 6.5
 FRAME_MS = 33
@@ -36,6 +38,16 @@ CAR_LANES = {
     "south": tuple((x, 295, 0, -1, 125) for x in (335, 365, 395)),
     "west": tuple((288, y, 1, 0, 288) for y in (168, 196)),
 }
+# Curb lane index and the approach whose through traffic the bypass joins.
+SLIP_LANES = {
+    "north": (2, "west"),
+    "east": (1, "north"),
+    "south": (0, "east"),
+    "west": (0, "south"),
+}
+SLIP_RADIUS = 124
+SLIP_ARC_LENGTH = SLIP_RADIUS * pi / 2
+YIELD_BEFORE_MERGE = 30
 
 
 def rounded(canvas, x, y, right, bottom, radius, **style):
@@ -57,18 +69,22 @@ def button_surface(root, colour):
 
 
 def car_coordinates(path, distance: float, turns: bool) -> tuple[float, float]:
-    """Follow the inbound lane, a quarter-circle bend, then the outbound lane."""
+    """Draw through traffic and optional right turns from the centre-line lanes."""
     x, y, dx, dy, _ = path
     lateral = abs(y - 210) if dx else abs(x - 410)
-    if not turns or (not dx and lateral == 45):
+    if not turns or lateral > 30:
         return x + dx * distance, y + dy * distance
 
-    # Left-hand traffic: curb lanes turn left, centre-line lanes turn right.
-    left = lateral > 30
-    radius = 24 if left else 78
     to_centre = abs(x - 410) if dx else abs(y - 210)
-    outer_lane, inner_lane = (75, 15) if dx else (42, 14)
-    bend_start = to_centre + (-outer_lane if left else inner_lane) - radius
+    inner_lane = 15 if dx else 14
+    radius = 78
+    return turn_coordinates(path, distance, to_centre + inner_lane - radius, radius, side=-1)
+
+
+def turn_coordinates(path, distance: float, bend_start: float, radius: float,
+                     side: int) -> tuple[float, float]:
+    """Follow a straight lane, a quarter circle, then the receiving lane."""
+    x, y, dx, dy, _ = path
     if distance <= bend_start:
         return x + dx * distance, y + dy * distance
 
@@ -76,9 +92,18 @@ def car_coordinates(path, distance: float, turns: bool) -> tuple[float, float]:
     angle = min(travel / radius, pi / 2)
     forward = bend_start + radius * sin(angle)
     sideways = radius * (1 - cos(angle)) + max(0, travel - radius * pi / 2)
-    if not left:
-        sideways = -sideways
-    return x + dx * forward + dy * sideways, y + dy * forward - dx * sideways
+    return x + dx * forward + side * dy * sideways, y + dy * forward - side * dx * sideways
+
+
+def slip_start(path) -> float:
+    x, y, dx, _, _ = path
+    to_centre = abs(x - 410) if dx else abs(y - 210)
+    receiving_lane_offset = 75 if dx else 42
+    return to_centre - receiving_lane_offset - SLIP_RADIUS
+
+
+def slip_coordinates(path, distance: float) -> tuple[float, float]:
+    return turn_coordinates(path, distance, slip_start(path), SLIP_RADIUS, side=1)
 
 
 class IntersectionCanvas(tk.Canvas):
@@ -87,8 +112,9 @@ class IntersectionCanvas(tk.Canvas):
     def __init__(self, parent: tk.Misc) -> None:
         super().__init__(parent, background="#183344", highlightthickness=0, width=820, height=420)
         self._state: IntersectionState | None = None
-        self._items: dict[str, tuple[int, int, int, int, int]] = {}
-        self._traffic = {direction: ApproachTraffic(len(lanes)) for direction, lanes in CAR_LANES.items()}
+        self._items: dict[str, tuple[int, int, int, int]] = {}
+        self._traffic = {direction: ApproachTraffic(len(lanes), SLIP_LANES[direction][0])
+                         for direction, lanes in CAR_LANES.items()}
         self._scale = 1.0
         self._extra_x = self._extra_y = 0.0
         self.bind("<Configure>", self._draw)
@@ -97,7 +123,6 @@ class IntersectionCanvas(tk.Canvas):
         self.delete("all")
         self._items.clear()
         scale = min(event.width / 820, event.height / 420)
-        digit_size = -round(38 * scale)
         extra_x = (event.width / scale - 820) / 2
         extra_y = (event.height / scale - 420) / 2
         self._scale, self._extra_x, self._extra_y = scale, extra_x, extra_y
@@ -111,17 +136,7 @@ class IntersectionCanvas(tk.Canvas):
         self.create_rectangle(-extra_x, 154, 820 + extra_x, 266, fill=road, outline="")
         self.create_rectangle(320, -extra_y, 500, 420 + extra_y, fill=road, outline="")
 
-        # Round off the four pavement corners.
-        for x, sx in ((320, -1), (500, 1)):
-            for y, sy in ((154, -1), (266, 1)):
-                cx, cy = x + sx * 26, y + sy * 26
-                self.create_rectangle(x, y, cx, cy, fill=road, outline="")
-                for radius, tint in ((26, curb), (22, "#2c5062"), (14, "#183344")):
-                    points = [cx, cy]
-                    for step in range(17):
-                        angle = step * pi / 32
-                        points.extend((cx - sx * radius * cos(angle), cy - sy * radius * sin(angle)))
-                    self.create_polygon(points, fill=tint, outline='')
+        self._draw_slip_lanes(scale, road)
 
         centre_line = "#b29e79"
         for start, end in ((-extra_x, 297), (523, 820 + extra_x)):
@@ -135,40 +150,17 @@ class IntersectionCanvas(tk.Canvas):
             for x in (350, 380, 440, 470):
                 self.create_line(x, start, x, end, fill=marking, dash=(8, 8))
 
-        for y in range(160, 266, 12):
+        for y in range(168, 252, 12):
             for x in (300, 509):
                 self.create_rectangle(x, y, x + 11, y + 7, fill=marking, outline="")
-        for x in range(325, 500, 14):
+        for x in range(338, 487, 14):
             for y in (136, 273):
                 self.create_rectangle(x, y, x + 7, y + 11, fill=marking, outline="")
 
         self._draw_zones(scale)
 
-        # Arrows indicate the inbound lanes for each approach.
-        for lanes in CAR_LANES.values():
-            for x, y, dx, dy, _ in lanes:
-                self.create_line(x - 40 * dx, y - 40 * dy, x - 20 * dx, y - 20 * dy,
-                                 fill=marking, arrow="last", arrowshape=(5, 8, 4))
-        # Each connector ends in a stop bar spanning only the incoming lanes.
-        groups = (
-            ("north", 592, 58, "↓", (522, 58, 508, 58, 508, 133, 412, 133)),
-            ("east", 700, 333, "←", (700, 289, 700, 276, 524, 276, 524, 212)),
-            ("south", 228, 362, "↑", (298, 362, 312, 362, 312, 287, 408, 287)),
-            ("west", 103, 87, "→", (103, 131, 103, 144, 296, 144, 296, 208)),
-        )
-        for direction, x, y, arrow, connector in groups:
-            self.create_line(*connector, width=max(4, 7 * scale), fill="#24334c", joinstyle="round")
-            self.create_line(*connector, width=max(2, 4 * scale), tags=f"link_{direction}")
-            rounded(self, x - 68, y - 39, x + 72, y + 49, 18, fill="#102638")
-            card = rounded(self, x - 70, y - 44, x + 70, y + 44, 18, fill="#101b32", width=2)
-            self.create_text(x, y - 28, text=f"{arrow} From {direction.title()}", fill="#edf3ff",
-                             font=(FONT, -round(max(10, 17 * scale)), "bold"))
-            rounded(self, x - 40, y - 14, x - 14, y + 36, 12, fill="#0d1728")
-            red = self.create_oval(x - 33, y - 10, x - 21, y + 2, outline="")
-            yellow = self.create_oval(x - 33, y + 5, x - 21, y + 17, outline="")
-            green = self.create_oval(x - 33, y + 20, x - 21, y + 32, outline="")
-            digits = self.create_text(x + 26, y + 11, font=(FONT, digit_size, "bold"))
-            self._items[direction] = red, yellow, green, digits, card
+        self._draw_lane_arrows(marking)
+        self._draw_signals(scale)
 
         self.scale("all", 0, 0, scale, scale)
         self.move("all", (event.width - 820 * scale) / 2, (event.height - 420 * scale) / 2)
@@ -182,38 +174,146 @@ class IntersectionCanvas(tk.Canvas):
                                    y + sy * 20 * (1 - sin(angle))))
                 self.create_polygon(points, fill=BACKGROUND, outline="")
         self._paint_signals()
+        self._paint_destinations()
         self.paint_cars()
 
+    def _draw_slip_lanes(self, scale: float, road: str) -> None:
+        for direction, (index, _) in SLIP_LANES.items():
+            path = CAR_LANES[direction][index]
+            start = slip_start(path)
+            _, _, dx, dy, _ = path
+            edges = ([], [])
+            for step in range(41):
+                fraction = step / 40
+                angle = fraction * pi / 2
+                x, y = slip_coordinates(path, start + fraction * SLIP_ARC_LENGTH)
+                nx = dy * cos(angle) - dx * sin(angle)
+                ny = -dx * cos(angle) - dy * sin(angle)
+                for edge, offset in zip(edges, (-10, 10)):
+                    edge.append((x + nx * offset, y + ny * offset))
+            self.create_polygon(*(edges[0] + edges[1][::-1]), fill=road, outline="")
+            # Continue the curb through the blue corner and leave the joins open.
+            outside = [(x, y) for x, y in edges[1] if (x < 320 or x > 500) and (y < 154 or y > 266)]
+            self.create_line(*outside, fill="#6c929e", width=max(1, 1.5 * scale),
+                             capstyle="round", joinstyle="round")
+
+        island = ((284, 157), (302, 149), (315, 133), (324, 116),
+                  (325, 142), (322, 151), (311, 157))
+        for sx in (-1, 1):
+            for sy in (-1, 1):
+                points = [(410 + sx * (x - 410), 210 + sy * (y - 210)) for x, y in island]
+                self.create_polygon(*points, smooth=True, splinesteps=16, fill="#254d5e",
+                                    outline="#7299a5", width=max(1, 1.5 * scale), tags="corner_island")
+
+    def _draw_lane_arrows(self, marking: str) -> None:
+        for direction, lanes in CAR_LANES.items():
+            slip_index, _ = SLIP_LANES[direction]
+            for index, path in enumerate(lanes):
+                x, y, dx, dy, _ = path
+                if index == slip_index:
+                    start = slip_start(path)
+                    arrow = [
+                        coordinate
+                        for distance in range(42, 81, 4)
+                        for coordinate in slip_coordinates(path, start + distance)
+                    ]
+                    self.create_line(*arrow, fill="#c1d7dc", width=max(1, 1.8 * self._scale),
+                                     arrow="last", arrowshape=(7, 9, 5))
+                    marking_distance = SLIP_ARC_LENGTH - YIELD_BEFORE_MERGE + 8
+                    yield_x, yield_y = slip_coordinates(path, start + marking_distance)
+                    angle = marking_distance / SLIP_RADIUS
+                    tx = dx * cos(angle) + dy * sin(angle)
+                    ty = dy * cos(angle) - dx * sin(angle)
+                    for lateral in (-5.5, 0, 5.5):
+                        px, py = yield_x - lateral * ty, yield_y + lateral * tx
+                        self.create_polygon(
+                            px - 5 * tx, py - 5 * ty,
+                            px + 3 * tx - 2 * ty, py + 3 * ty + 2 * tx,
+                            px + 3 * tx + 2 * ty, py + 3 * ty - 2 * tx,
+                            fill="#d6e6ee", outline="", tags="yield_marking",
+                        )
+                self.create_line(x - 40 * dx, y - 40 * dy, x - 20 * dx, y - 20 * dy,
+                                 fill=marking, arrow="last", arrowshape=(5, 8, 4))
+                if index == (0 if direction in ("north", "east") else len(lanes) - 1):
+                    self.create_line(
+                        x - 34 * dx, y - 34 * dy, x - 27 * dx - 7 * dy, y - 27 * dy + 7 * dx,
+                        fill=marking, arrow="last", arrowshape=(4, 5, 3),
+                    )
+
+    def _draw_signals(self, scale: float) -> None:
+        label_font = (FONT, -round(max(8, 10 * scale)), "bold")
+        timer_font = ("Consolas", -round(max(11, 16 * scale)), "bold")
+        # The stop bars stay on the approach. The heads face that approach
+        # from overhead masts across the intersection.
+        for direction, arrow, head, pole, readout, stop_bar in (
+            ("north", "↓", (470, 312), (410, 312), (434, 312), (418, 133, 497, 133)),
+            ("east", "←", (269, 238), (269, 282), (233, 231), (524, 211, 524, 263)),
+            ("south", "↑", (380, 108), (410, 108), (416, 108), (323, 287, 402, 287)),
+            ("west", "→", (550, 182), (550, 135), (586, 189), (296, 157, 296, 209)),
+        ):
+            self.create_line(*stop_bar, fill="#edf3ff", width=max(2, 3 * scale))
+            x, y = head
+            pole_x, pole_y = pole
+            tags = ("signal_overlay", f"signal_{direction}")
+            self.create_line(*pole, *head, fill="#8198ab", width=max(1, 2 * scale),
+                             capstyle="round", tags=tags)
+            self.create_oval(pole_x - 4, pole_y - 4, pole_x + 4, pole_y + 4,
+                             fill="#9db4c1", outline="#263d4e", tags=tags)
+            rounded(self, x - 9, y - 19, x + 9, y + 19, 6, fill="#090f1b", tags=tags)
+            lamps = tuple(
+                self.create_oval(x - 3.5, lamp_y - 3.5, x + 3.5, lamp_y + 3.5, outline="", tags=tags)
+                for lamp_y in (y - 10, y, y + 10)
+            )
+            label_x, label_y = readout
+            rounded(self, label_x - 26, label_y - 16, label_x + 26, label_y + 16, 7,
+                    fill="#0e2232", tags=tags)
+            self.create_text(label_x, label_y - 7, text=f"{direction.title()} {arrow}",
+                             fill=TEXT, font=label_font, tags=tags)
+            digits = self.create_text(label_x, label_y + 6, font=timer_font, tags=tags)
+            self._items[direction] = (*lamps, digits)
+
     def _draw_zones(self, scale: float) -> None:
-        label_font = (FONT, -round(max(10, 15 * scale)), "bold")
+        label_font = (FONT, -round(max(9, 14 * scale)), "bold")
+        detail_font = (FONT, -round(max(8, 11 * scale)))
+        self.create_text(20, 25, anchor="w", text="Car color shows destination", fill=TEXT, font=detail_font)
+        self.create_text(20, 42, anchor="w", text="Zone counts in cars/min", fill=MUTED, font=detail_font)
 
         # School grounds beside the north approach, with a walk to the crossing.
-        self.create_line(281, 103, 281, 134, 321, 134, fill="#bbad76", width=5)
-        rounded(self, 185, 15, 303, 119, 12, fill="#304e49")
-        self.create_text(244, 32, text=TRAFFIC_ZONES["north"], fill="#ffdfa0", font=label_font)
+        self.create_line(292, 103, 292, 122, 287, 125, fill="#bbad76", width=5)
+        for step in range(4):
+            x, y = 288 + step * 5, 125 + step * 5
+            self.create_line(x - 3, y + 3, x + 3, y - 3, fill="#c4ccd6", width=max(1, 2 * scale))
+        rounded(self, 185, 15, 303, 119, 12, fill="#304e49",
+                width=max(1, 1.5 * scale), tags="zone_north")
         self.create_rectangle(202, 63, 274, 98, fill="#d4ad70", outline="")
         self.create_polygon(196, 64, 238, 46, 280, 64, fill="#b0774f", outline="")
         self.create_rectangle(231, 76, 245, 98, fill="#53463f", outline="")
         for x in (210, 254):
             self.create_rectangle(x, 74, x + 12, 84, fill="#597383", outline="")
-        self.create_line(238, 101, 281, 101, 281, 119, fill="#bbad76", width=4)
+        self.create_line(238, 101, 292, 101, 292, 119, fill="#bbad76", width=4)
 
-        # Shops and parking just off the east approach.
+        # Offices and shops share the east district.
         self.create_rectangle(737, 106, 754, 150, fill="#506278", outline="")
-        rounded(self, 673, 15, 808, 127, 12, fill="#30465a")
-        self.create_text(740, 32, text=TRAFFIC_ZONES["east"], fill="#9de0ff", font=label_font)
-        self.create_rectangle(690, 48, 789, 82, fill="#8d7597", outline="")
-        for x in (692, 725, 758):
-            self.create_rectangle(x, 57, x + 28, 76, fill="#c4c4d9", outline="")
-            self.create_rectangle(x, 53, x + 28, 59, fill="#cc8b83", outline="")
-        self.create_rectangle(691, 87, 790, 119, fill="#46566a", outline="")
-        for x in (702, 717, 768, 783):
-            self.create_line(x, 91, x, 110, fill="#94a7b9")
+        rounded(self, 673, 15, 808, 141, 12, fill="#30465a",
+                width=max(1, 1.5 * scale), tags="zone_east")
+        self.create_rectangle(688, 46, 721, 115, fill="#617897", outline="")
+        self.create_rectangle(686, 45, 723, 50, fill="#a5bbce", outline="")
+        for y in (56, 67, 78, 89):
+            for x in (694, 706):
+                self.create_rectangle(x, y, x + 9, y + 6, fill="#add5dc", outline="")
+        self.create_rectangle(700, 102, 710, 115, fill="#405671", outline="")
+        self.create_rectangle(730, 58, 791, 92, fill="#8d7597", outline="")
+        for x in (733, 763):
+            self.create_rectangle(x, 66, x + 24, 86, fill="#c4c4d9", outline="")
+            self.create_rectangle(x, 62, x + 24, 69, fill="#cc8b83", outline="")
+        self.create_rectangle(730, 96, 791, 119, fill="#46566a", outline="")
+        for x in (738, 750, 776, 788):
+            self.create_line(x, 100, x, 114, fill="#94a7b9")
 
         # Homes face the local road feeding the west approach.
         self.create_rectangle(71, 270, 83, 328, fill="#506278", outline="")
-        rounded(self, 15, 300, 149, 407, 12, fill="#2f5049")
-        self.create_text(82, 390, text=TRAFFIC_ZONES["west"], fill="#b5efc9", font=label_font)
+        rounded(self, 15, 300, 149, 407, 12, fill="#2f5049",
+                width=max(1, 1.5 * scale), tags="zone_west")
         self.create_line(77, 300, 77, 328, 124, 328, fill="#819081", width=4)
         for x, y in ((28, 352), (64, 363), (108, 352)):
             self.create_rectangle(x, y - 8, x + 23, y + 11, fill="#d2bd9c", outline="")
@@ -222,14 +322,24 @@ class IntersectionCanvas(tk.Canvas):
             self.create_rectangle(x + 9, y + 2, x + 15, y + 11, fill="#696177", outline="")
 
         # The divided north–south road carries through traffic from the south.
-        self.create_line(509, 372, 533, 372, fill="#6d9b93", width=3)
-        rounded(self, 520, 354, 625, 386, 7, fill="#285654")
-        self.create_text(572, 370, text=TRAFFIC_ZONES["south"], fill="#dbfbec", font=label_font)
+        self.create_line(509, 372, 533, 372, fill="#7795ad", width=3)
+        rounded(self, 520, 350, 650, 394, 8, fill="#30445b",
+                width=max(1, 1.5 * scale), tags="zone_south")
+
+        for direction, x, title_y, readings_y in (
+            ("north", 244, 32, 109), ("east", 740, 32, 129),
+            ("south", 585, 363, 382), ("west", 82, 382, 398),
+        ):
+            self.create_text(x, title_y, text=f"{DESTINATION_ARROWS[direction]} {zone_name(direction, '')}",
+                             fill=DESTINATION_COLOURS[direction], font=label_font, tags=f"zone_title_{direction}")
+            self.create_text(x - 5 if direction == "north" else x, readings_y,
+                             fill=TEXT, font=detail_font, tags=f"zone_counts_{direction}")
 
     def reset_traffic(self, state: IntersectionState) -> None:
         rng = Random(42)  # Keep the same scenario repeatable for the classroom demo.
         self._traffic = {
-            direction: ApproachTraffic(len(lanes), int(state.signals[direction].expected_arrivals + 0.5), rng=rng)
+            direction: ApproachTraffic(len(lanes), SLIP_LANES[direction][0],
+                                       state.routes.get(direction, NO_TRIPS), rng=rng)
             for direction, lanes in CAR_LANES.items()
         }
         self.paint_cars()
@@ -237,6 +347,8 @@ class IntersectionCanvas(tk.Canvas):
     def advance_traffic(self, seconds: float, state: IntersectionState) -> None:
         if seconds <= 0:
             return
+
+        bypasses = {direction: self._bypass_control(direction, seconds) for direction in SLIP_LANES}
 
         for direction, lanes in CAR_LANES.items():
             # Lanes on the same approach have the same length.
@@ -246,9 +358,31 @@ class IntersectionCanvas(tk.Canvas):
             exit_distance = max(410 + self._extra_x, 210 + self._extra_y) + 220
             signal = state.signals[direction]
             self._traffic[direction].advance(
-                seconds, signal.expected_arrivals, signal.colour == "green",
-                -upstream - extension - CAR_RADIUS, exit_distance,
+                seconds, state.routes.get(direction, NO_TRIPS), signal.colour == "green",
+                -upstream - extension - CAR_RADIUS, exit_distance, bypasses[direction],
             )
+
+    def _bypass_control(self, direction: str, seconds: float) -> Bypass:
+        index, through_direction = SLIP_LANES[direction]
+        path = CAR_LANES[direction][index]
+        start = slip_start(path)
+        merge = start + SLIP_ARC_LENGTH
+        merge_x, merge_y = slip_coordinates(path, merge)
+        through_index = SLIP_LANES[through_direction][0]
+        x, y, dx, dy, _ = CAR_LANES[through_direction][through_index]
+        merge_position = (merge_x - x) * dx + (merge_y - y) * dy
+        remaining = (
+            410 + self._extra_x - (merge_x - 410) * dx
+            if dx else 210 + self._extra_y - (merge_y - 210) * dy
+        )
+        # Leave room for the turn and for speed differences on the shared exit.
+        gap_ahead = CAR_SPACING + (MAX_CAR_SPEED - MIN_CAR_SPEED) * remaining / MIN_CAR_SPEED
+        gap_behind = gap_ahead + MAX_CAR_SPEED * (seconds + YIELD_BEFORE_MERGE / MIN_CAR_SPEED)
+        clear = all(
+            not -gap_behind < car.position - merge_position < gap_ahead
+            for car in self._traffic[through_direction].lanes[through_index].cars if car.movement == "through"
+        )
+        return Bypass(start + 45, merge - YIELD_BEFORE_MERGE, clear)
 
     def paint_cars(self) -> None:
         self.delete("car")
@@ -256,28 +390,44 @@ class IntersectionCanvas(tk.Canvas):
         for direction, paths in CAR_LANES.items():
             for path, lane in zip(paths, self._traffic[direction].lanes):
                 for car in lane.cars:
-                    road_x, road_y = car_coordinates(path, car.position, car.turns)
+                    if car.movement == "left":
+                        road_x, road_y = slip_coordinates(path, car.position)
+                    else:
+                        road_x, road_y = car_coordinates(path, car.position, car.movement == "right")
                     x = (road_x + self._extra_x) * self._scale
                     y = (road_y + self._extra_y) * self._scale
+                    colour = DESTINATION_COLOURS[DESTINATIONS[direction][car.movement]]
                     self.create_oval(x - radius, y - radius, x + radius, y + radius,
-                                     fill="#8bd9ff", outline="#142b3b", tags="car")
+                                     fill=colour, outline="#142b3b", tags="car")
+        self.tag_raise("signal_overlay")
 
     def show_state(self, state: IntersectionState) -> None:
         self._state = state
         self._paint_signals()
+        self._paint_destinations()
+
+    def _paint_destinations(self) -> None:
+        if self._state is None:
+            return
+        totals = destination_totals(self._state.routes)
+        busiest = max(totals.values())
+        for direction, to_zone in totals.items():
+            from_zone = self._state.signals[direction].expected_arrivals
+            label = zone_name(direction, self._state.traffic_context)
+            self.itemconfigure(f"zone_title_{direction}", text=f"{DESTINATION_ARROWS[direction]} {label}")
+            self.itemconfigure(f"zone_counts_{direction}", text=f"To {to_zone:.1f}  ·  From {from_zone:.1f}")
+            outline = DESTINATION_COLOURS[direction] if to_zone == busiest and busiest > 0 else ""
+            self.itemconfigure(f"zone_{direction}", outline=outline)
 
     def _paint_signals(self) -> None:
-        for direction, (red, yellow, green, digits, card) in self._items.items():
+        for direction, (red, yellow, green, digits) in self._items.items():
             signal = self._state.signals[direction] if self._state else None
             colour = signal.colour if signal else None
             self.itemconfigure(red, fill=RED if colour == "red" else "#543238")
             self.itemconfigure(yellow, fill=YELLOW if colour == "yellow" else "#594c2f")
             self.itemconfigure(green, fill=GREEN if colour == "green" else "#264a3d")
             self.itemconfigure(digits, text=str(signal.countdown) if signal else "",
-                               fill=SIGNAL_COLOURS[colour] if colour else MUTED)
-            accent = SIGNAL_COLOURS.get(colour, "#52657d")
-            self.itemconfigure(card, outline=accent)
-            self.itemconfigure(f"link_{direction}", fill=accent)
+                               fill=SIGNAL_COLOURS.get(colour, MUTED))
 
 
 class TrafficSimulator(ttk.Frame):
