@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0c1324">
+  <title>Traffic Signal Simulator</title>
+  <link rel="stylesheet" href="./web/style.css">
+  <script type="module" src="./web/app.mjs"></script>
+</head>
+<body>
+  <main id="simulator" aria-label="Traffic Signal Simulator">
+    <header>
+      <span class="app-icon" aria-hidden="true"><i></i><i></i><i></i></span>
+      <h1 id="context">Traffic simulator</h1>
+      <time id="clock">--:--:--</time>
+    </header>
+    <p id="reason" role="status">Loading traffic data…</p>
+    <div class="workspace">
+      <div class="map">
+        <canvas id="map" role="img" aria-label="Four-way intersection. Vehicle colors show their destinations."></canvas>
+      </div>
+      <aside aria-label="Cycle and ambulance controls">
+        <div class="cycle-title">
+          <h2>Cycle</h2>
+          <div id="cycle-start">—</div>
+          <div id="progress">—</div>
+        </div>
+        <div class="timeline" id="timeline">
+          <div class="track"><span id="fill"></span></div>
+          <input id="seek" type="range" min="0" max="1" value="0" disabled aria-label="Second in the current cycle">
+          <div id="markers"></div>
+        </div>
+        <div class="actions">
+          <label for="radius">Detection radius</label>
+          <select id="radius"><option value="500">500 m</option><option value="1000">1000 m</option></select>
+          <button id="ambulance" type="button" disabled>Ambulance demo</button>
+          <button id="next" type="button" disabled>+ Next cycle</button>
+          <button id="present" type="button" aria-pressed="false">Present <kbd>F11</kbd></button>
+        </div>
+      </aside>
+    </div>
+    <form id="setup">
+      <label for="date">Date</label>
+      <select id="date" required aria-label="Date"></select>
+      <label for="time">HH:MM</label>
+      <input id="time" type="text" value="07:45" pattern="([01][0-9]|2[0-3]):[0-5][0-9]" maxlength="5" required aria-label="Start time in 24-hour format" title="Enter a 24-hour time such as 07:45" autocomplete="off">
+      <button class="primary" id="start" disabled>Start</button>
+    </form>
+    <noscript>This simulator requires JavaScript.</noscript>
+  </main>
+</body>
+</html>

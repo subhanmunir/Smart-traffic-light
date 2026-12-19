@@ -2,6 +2,29 @@
 
 An ICT project that simulates traffic at a four-way intersection. The Python desktop app uses 30 days of synthetic trip data to allocate green time, animate vehicles, and demonstrate how an ambulance can request priority at a traffic signal.
 
+## Browser version
+
+The browser version reproduces the desktop map, signal heads, district cards, cycle slider, presentation mode, and ambulance demo. It uses the same CSV, timing rules, vehicle movement model, and seeded starting traffic. The site runs entirely in the browser with no backend, packages to install, or external requests.
+
+To preview it locally, run this from the repository root:
+
+```bash
+python -m http.server 8000
+```
+
+Open [localhost:8000](http://localhost:8000).
+
+### Publish on GitHub Pages
+
+1. Push the project changes to the repository's default branch.
+2. Open **Settings → Pages** and choose **GitHub Actions** as the publishing source.
+3. Open **Actions → Publish browser simulator**, choose **Run workflow**, and select the default branch.
+4. After the workflow succeeds, copy the URL from the **github-pages** deployment. For the current repository, the default address is `https://subhanmunir.github.io/Smart-traffic-light/`.
+
+The workflow publishes the browser app and synthetic CSV. See the [GitHub Pages workflow guide](https://docs.github.com/en/pages/getting-started-with-github-pages/using-custom-workflows-with-github-pages).
+
+To refresh the web map after changing the desktop drawing, run `python web/export_scene.py` on a computer with Tkinter. This regenerates the checked-in `web/scene.json`.
+
 ## Run the simulator
 
 You need **Python 3.10 or newer** with **Tkinter** and a graphical desktop. No third-party Python packages are required. To check that Tkinter is available, run `python -m tkinter`. A small Tk window should open.
