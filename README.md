@@ -1,38 +1,70 @@
-# Traffic Signal Simulator
+# Smart Traffic Signal Simulator
 
-This Python desktop simulator uses 30 days of synthetic origin-to-destination trips to animate traffic and assign green time at a four-way intersection.
+An ICT project that simulates traffic at a four-way intersection. The Python desktop app uses 30 days of synthetic trip data to allocate green time, animate vehicles, and demonstrate how an ambulance can request priority at a traffic signal.
 
-## Launch
+## Run the simulator
 
-With Python 3.10 or newer and Tkinter installed, open a terminal in this folder and run `python app.py`. Choose a date, type a 24-hour time in `HH:MM` format, and click **Start**. If you need to regenerate the included dataset, run `python traffic_data.py`.
+You need **Python 3.10 or newer** with **Tkinter** and a graphical desktop. No third-party Python packages are required. To check that Tkinter is available, run `python -m tkinter`. A small Tk window should open.
 
-## Classroom demo
+From a terminal in the repository folder, run:
 
-| Date | Time | What to point out |
+```bash
+python app.py
+```
+
+1. Choose a date and enter a time in 24-hour `HH:MM` format.
+2. Click **Start**. Watch the signal countdowns, traffic queues, and district cards. Each vehicle's color indicates its destination. The district cards show estimated trips to and from each zone in cars per minute.
+3. Drag the cycle slider to inspect a phase or click **Next cycle** to advance the simulation clock and traffic to the next cycle. Use **F11** to enter full screen and **Esc** to exit it.
+
+### Scenarios to try
+
+| Date | Time | What to watch |
 | --- | --- | --- |
-| Monday, 2 November 2026 | `06:45` | Most trips leave the west residential area for work and the highway. |
-| Monday, 2 November 2026 | `07:45` or `14:30` | Most trips head north toward the school. The north approach sends the fewest cars into the intersection. |
-| Monday, 2 November 2026 | `09:30` | Office arrival rush. Most trips head east toward the offices, and the east approach sends the fewest cars. |
-| Monday, 2 November 2026 | `16:35` | Office departure rush. Most trips leave the east office district for homes and the highway. |
-| Monday, 2 November 2026 | `17:30` | Evening rush traffic heads south toward the highway. |
-| Monday, 2 November 2026 | `18:40` | Evening trips bring drivers back to the west residential area. |
-| Saturday, 7 November 2026 | `14:00` or `20:00` | Commercial rush. Most trips head east toward shops, and the east approach sends the fewest cars. The evening rush also runs on weekdays. |
-| Saturday, 7 November 2026 | `01:00` | Traffic is light, with most of it passing along the north–south corridor. |
+| Mon, 2 Nov 2026 | `07:45` | School drop-off sends many trips north. In the first cycle, south gets 40 seconds of green, while west gets 19 seconds because many west arrivals use the left-turn bypass. |
+| Mon, 2 Nov 2026 | `09:30` | Office arrivals head east. Compare the busiest destination with the approach that gets the longest green. |
+| Mon, 2 Nov 2026 | `16:35` | Office departures load the east approach as vehicles leave for homes and the highway. |
+| Sat, 7 Nov 2026 | `01:00` | Overnight demand is light, with most traffic using the north–south corridor. |
 
-Each car uses its destination's color. The zone cards show estimated cars per minute going to and coming from each district. The outline marks the busiest destination. Trips that start and end on the same side stay outside the junction.
+## How the signal timing works
 
-Each signal uses only its own through and right-turn demand to set green time. Red digits count down to green, green digits count down to yellow, and yellow digits count down to red. The planned timings stay fixed for the current cycle.
+At the beginning of each cycle, the controller looks up average route counts for the current weekday and minute. For each approach, **signal demand** is the estimated number of straight and right-turn trips per minute. Left turns use a bypass and yield before merging.
 
-At Start, each approach gets about 20 seconds of initial traffic. New cars arrive at the recorded rates and keep their destination while waiting. Left turns take the bypass around the blue island, yield to through traffic, and leave a gap between consecutive merges. Right turns use the lane nearest the center line, and straight traffic can use any inbound lane.
+The busiest approach sets the available extra green time. It gets **15 seconds** at zero demand, **30 seconds** at 10 cars/min, and **40 seconds** at 25 cars/min or more. Between these points, the controller scales the extra time linearly. Each approach then gets its share of the extra time based on its demand relative to the busiest approach:
 
-Cars accelerate away from queues, brake as they approach stopped traffic, and slow for turns. **Next cycle** advances the simulation clock to the next cycle's start and carries the traffic through the remaining time in the current cycle.
+```text
+green_seconds = 15 + round(extra_seconds * approach_demand / busiest_demand)
+```
 
-The CSV contains four approach totals and twelve directional trip counts, such as `west_to_north`. Older files with approach totals still load. The simulator estimates their route mix from the time-of-day profiles.
+If all four demands are zero, every approach receives 15 seconds of green. The normal phase order is **North → East → South → West**, with **3 seconds of yellow** after each green. Theoretical normal cycle bounds are **72–172 seconds**, depending on the sum of the four green durations. The controller recalculates timing at the start of the next cycle.
+
+For example, at Monday 07:45, south has 27 signal-controlled arrivals per minute and receives the full 25 extra seconds. East has 18, so it gets `15 + round(25 × 18 / 27) = 32` seconds. Together, the four green durations are `17 + 32 + 40 + 19` seconds. With four yellow intervals, the cycle lasts **120 seconds**.
 
 ## Ambulance demo
 
-Choose **500 m** or **1000 m** under **Detection radius** and click **Ambulance demo**. The demo starts just outside the selected radius and detects the ambulance after two simulated seconds. It plays one GPS fix per simulated second for the approach at 60 km/h. The GPS approach plays at **12×**. On the map, the ambulance moves with the traffic and its crossing time depends on the queue. Clearance phases play at **2×**. For a comparison, start from the same date, time and cycle position before selecting the other radius.
+Select **500 m** or **1000 m** under **Detection radius** and click **Ambulance demo**. The simulator replays GPS positions for an ambulance approaching from the north. The status shows the approach before the ambulance enters the visible lane.
 
-At detection, the controller extends an existing north green or clears the previous phase with yellow and all-red before opening north. It holds north green until the replay confirms that the ambulance has cleared the junction. Bypass merges wait during preemption. The cycle slider and next-cycle button are available again when normal timing resumes.
+1. When the ambulance enters the detection radius, the controller holds an existing north green or ends the active phase with yellow and an all-red interval before opening north.
+2. The ambulance joins the center lane on the north approach and follows the vehicles ahead. North stays green until it passes the far side of the junction.
+3. After it clears, north goes through yellow and all-red, and a fresh normal cycle begins.
 
-This classroom demo uses a scripted position feed and an illustrative two-second all-red interval. The status shows the ambulance's GPS approach before it enters the visible map. It then joins the center lane on the north approach, follows the cars ahead, and keeps its green until it passes the far side of the junction.
+The demo uses simulated positions and an illustrative **2-second all-red interval**. It is intended for classroom demonstration with synthetic traffic data.
+
+## Dataset and project files
+
+The included CSV has **43,200 records**, one per minute over 30 days. Each record stores the date, time, traffic scenario, four approach totals, and 12 origin-to-destination counts such as `west_to_north`. During simulation, the loader averages matching weekday and minute records. The controller uses those averages for timing, and the animation uses them to generate vehicle arrivals.
+
+| File | Purpose |
+| --- | --- |
+| [`app.py`](app.py) | Tkinter interface, intersection drawing, playback controls, and simulation clock. |
+| [`controller.py`](controller.py) | Green time allocation, signal states, countdowns, and ambulance preemption. |
+| [`traffic_flow.py`](traffic_flow.py) | Vehicle arrivals, lane selection, acceleration, braking, queues, and merges. |
+| [`traffic_data.py`](traffic_data.py) | Generates the dataset and loads average trip rates by weekday and minute. |
+| [`traffic_data.csv`](traffic_data.csv) | Included synthetic traffic dataset. |
+| [`ambulance_tracker.py`](ambulance_tracker.py) | Simulated ambulance position updates and detection radius. |
+
+To regenerate the dataset, run `python traffic_data.py`. This replaces the included `traffic_data.csv`.
+
+## Project members
+
+- Syed Subhan Munir
+- Fazal Abbas
