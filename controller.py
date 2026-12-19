@@ -15,6 +15,7 @@ MODERATE_GREEN_SECONDS = 30
 MAX_GREEN_SECONDS = 40
 YELLOW_SECONDS = 3
 DEMO_CLEARANCE_SECONDS = 2
+AMBULANCE_LANE_ENTRY_METRES = 100
 MODERATE_ARRIVALS = 10  # Cars per minute on the busiest approach.
 HEAVY_ARRIVALS = 25
 
@@ -81,12 +82,16 @@ class TrafficController:
         self._clearance_signal: str | None = None
         self._stage_remaining = 0
         self.ambulance_result = ""
+        self._track_ambulance_in_lane = False
+        self._ambulance_entered_lane = False
 
-    def start_ambulance_demo(self, radius_metres: int) -> IntersectionState:
+    def start_ambulance_demo(self, radius_metres: int, *, track_in_lane: bool = False) -> IntersectionState:
         if radius_metres not in DETECTION_RADII:
             raise ValueError("Choose a 500 m or 1000 m detection radius.")
         if self._ambulance is None:
             self._ambulance = AmbulanceReplay(radius_metres)
+            self._track_ambulance_in_lane = track_in_lane
+            self._ambulance_entered_lane = False
             self._ambulance_stage = "approaching"
             self.ambulance_result = ""
         return self.snapshot()
@@ -104,7 +109,7 @@ class TrafficController:
         self._ambulance_stage = "entry_clearance"
         self._stage_remaining = DEMO_CLEARANCE_SECONDS
 
-    def _advance_ambulance(self) -> None:
+    def _advance_ambulance(self, ambulance_lane_position: float | None) -> None:
         ambulance = self._ambulance
         stage = self._ambulance_stage
         if stage == "approaching":
@@ -124,7 +129,14 @@ class TrafficController:
 
         self._now += timedelta(seconds=1)
         if stage == "priority":
-            ambulance.advance(north_green=True)
+            if self._track_ambulance_in_lane and (self._ambulance_entered_lane or
+                    ambulance.distance_metres <= AMBULANCE_LANE_ENTRY_METRES + 1e-8):
+                if ambulance_lane_position is None:
+                    return
+                self._ambulance_entered_lane = True
+                ambulance.distance_metres = -ambulance_lane_position
+            else:
+                ambulance.advance(north_green=True)
             if ambulance.cleared:
                 self._ambulance_stage = "exit_yellow"
                 self._stage_remaining = YELLOW_SECONDS
@@ -144,7 +156,7 @@ class TrafficController:
             self._ambulance_stage = "exit_clearance"
             self._stage_remaining = DEMO_CLEARANCE_SECONDS
         else:
-            self.ambulance_result = f"Ambulance cleared · {ambulance.waited_seconds} s stopped at the line"
+            self.ambulance_result = "Ambulance cleared · normal signals resumed"
             self._ambulance = None
             self._ambulance_stage = ""
             self._cycle = self._plan_cycle(self._now)
@@ -234,6 +246,9 @@ class TrafficController:
             status = "Ambulance crossing · north green held"
         elif distance == 0 and stage != "priority":
             status = "Ambulance waiting at the stop line"
+        elif self._track_ambulance_in_lane and stage == "priority" and (
+                self._ambulance_entered_lane or distance <= AMBULANCE_LANE_ENTRY_METRES + 1e-8):
+            status = "Ambulance in north lane · green held"
         else:
             label = {"approaching": "Ambulance approaching", "priority": "North green held"}.get(
                 stage, "Clearing the intersection")
@@ -272,7 +287,7 @@ class TrafficController:
             routes=self._cycle.routes,
         )
 
-    def advance(self, seconds: int = 1) -> IntersectionState:
+    def advance(self, seconds: int = 1, *, ambulance_lane_position: float | None = None) -> IntersectionState:
         """Advance by a nonnegative whole number of seconds and return the new state."""
         seconds = index(seconds)
         if seconds < 0:
@@ -280,7 +295,7 @@ class TrafficController:
 
         target = self._now + timedelta(seconds=seconds)
         while self._ambulance is not None and self._now < target:
-            self._advance_ambulance()
+            self._advance_ambulance(ambulance_lane_position)
         if self._ambulance is None:
             self._advance_normal(target)
         return self.snapshot()
