@@ -26,3 +26,11 @@ Each signal uses only its own through and right-turn demand to set green time. R
 At Start, each approach gets about one minute of initial traffic. New cars arrive at the recorded rates and keep their destination while waiting. Left turns take the bypass around the blue island and yield to through traffic. Right turns use the lane nearest the center line, and straight traffic can use any inbound lane.
 
 The CSV contains four approach totals and twelve directional trip counts, such as `west_to_north`. Older files with approach totals still load. The simulator estimates their route mix from the time-of-day profiles.
+
+## Ambulance demo
+
+Choose **500 m** or **1000 m** under **Detection radius** and click **Ambulance demo**. The demo starts just outside the selected radius and detects the ambulance after two simulated seconds. It plays one GPS fix per simulated second for an ambulance traveling south at 60 km/h. Playback runs at **8× speed**, so the complete demo takes about **5 seconds** at 500 m or **9 seconds** at 1000 m. For a comparison, start from the same date, time and cycle position before selecting the other radius.
+
+At detection, the controller extends an existing north green or clears the previous phase with yellow and all-red before opening north. It holds north green until the replay confirms that the ambulance has cleared the junction. Bypass merges wait during preemption. The cycle slider and next-cycle button are available again when normal timing resumes.
+
+This classroom demo uses a scripted position feed and an illustrative two-second all-red interval. The ambulance marker follows its own route and the stop metric counts time waiting for a green at the stop line. The demo has no phone GPS connection or queue interaction for the ambulance itself.

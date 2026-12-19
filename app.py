@@ -11,6 +11,8 @@ from random import Random
 from time import monotonic
 from tkinter import messagebox, ttk
 
+from ambulance_tracker import (CLEARANCE_DISTANCE_METRES, DETECTION_RADII,
+                               MAX_START_DISTANCE_METRES, SPEED_METRES_PER_SECOND)
 from controller import IntersectionState, TrafficController
 from traffic_data import DEFAULT_CSV, DESTINATIONS, TrafficHistory, destination_totals, zone_name
 from traffic_flow import CAR_SPACING, MAX_CAR_SPEED, MIN_CAR_SPEED, NO_TRIPS, ApproachTraffic, Bypass
@@ -31,6 +33,9 @@ DESTINATION_ARROWS = {"north": "↑", "east": "→", "south": "↓", "west": "�
 FONT = "Segoe UI Variable Display"
 CAR_RADIUS = 6.5
 FRAME_MS = 33
+REPLAY_FRAME_MS = 16
+AMBULANCE_REPLAY_SPEED = 8
+TRAFFIC_STEP_SECONDS = 1 / 30
 # Stop-line position, travel direction, and upstream distance at the base map size.
 CAR_LANES = {
     "north": tuple((x, 125, 0, 1, 125) for x in (425, 455, 485)),
@@ -113,6 +118,8 @@ class IntersectionCanvas(tk.Canvas):
         super().__init__(parent, background="#183344", highlightthickness=0, width=820, height=420)
         self._state: IntersectionState | None = None
         self._items: dict[str, tuple[int, int, int, int]] = {}
+        self._car_items: list[tuple[int, str]] = []
+        self._ambulance_items: tuple[int, int] | None = None
         self._traffic = {direction: ApproachTraffic(len(lanes), SLIP_LANES[direction][0])
                          for direction, lanes in CAR_LANES.items()}
         self._scale = 1.0
@@ -122,6 +129,8 @@ class IntersectionCanvas(tk.Canvas):
     def _draw(self, event: tk.Event) -> None:
         self.delete("all")
         self._items.clear()
+        self._car_items.clear()
+        self._ambulance_items = None
         scale = min(event.width / 820, event.height / 420)
         extra_x = (event.width / scale - 820) / 2
         extra_y = (event.height / scale - 420) / 2
@@ -345,10 +354,17 @@ class IntersectionCanvas(tk.Canvas):
         self.paint_cars()
 
     def advance_traffic(self, seconds: float, state: IntersectionState) -> None:
-        if seconds <= 0:
-            return
+        # Fast playback can cover several normal updates in one paint. Keep
+        # the lane and merge checks at their usual simulation time step.
+        while seconds > 0:
+            step = min(seconds, TRAFFIC_STEP_SECONDS)
+            self._advance_traffic_step(step, state)
+            seconds -= step
 
-        bypasses = {direction: self._bypass_control(direction, seconds) for direction in SLIP_LANES}
+    def _advance_traffic_step(self, seconds: float, state: IntersectionState) -> None:
+        hold_merges = state.ambulance_stage not in ("", "approaching")
+        bypasses = {direction: self._bypass_control(direction, seconds, hold_merges)
+                    for direction in SLIP_LANES}
 
         for direction, lanes in CAR_LANES.items():
             # Lanes on the same approach have the same length.
@@ -362,7 +378,7 @@ class IntersectionCanvas(tk.Canvas):
                 -upstream - extension - CAR_RADIUS, exit_distance, bypasses[direction],
             )
 
-    def _bypass_control(self, direction: str, seconds: float) -> Bypass:
+    def _bypass_control(self, direction: str, seconds: float, hold_merges: bool) -> Bypass:
         index, through_direction = SLIP_LANES[direction]
         path = CAR_LANES[direction][index]
         start = slip_start(path)
@@ -378,15 +394,15 @@ class IntersectionCanvas(tk.Canvas):
         # Leave room for the turn and for speed differences on the shared exit.
         gap_ahead = CAR_SPACING + (MAX_CAR_SPEED - MIN_CAR_SPEED) * remaining / MIN_CAR_SPEED
         gap_behind = gap_ahead + MAX_CAR_SPEED * (seconds + YIELD_BEFORE_MERGE / MIN_CAR_SPEED)
-        clear = all(
+        clear = not hold_merges and all(
             not -gap_behind < car.position - merge_position < gap_ahead
             for car in self._traffic[through_direction].lanes[through_index].cars if car.movement == "through"
         )
         return Bypass(start + 45, merge - YIELD_BEFORE_MERGE, clear)
 
-    def paint_cars(self) -> None:
-        self.delete("car")
+    def paint_cars(self, second_progress: float = 0.0) -> None:
         radius = CAR_RADIUS * self._scale
+        item_index = 0
         for direction, paths in CAR_LANES.items():
             for path, lane in zip(paths, self._traffic[direction].lanes):
                 for car in lane.cars:
@@ -397,9 +413,51 @@ class IntersectionCanvas(tk.Canvas):
                     x = (road_x + self._extra_x) * self._scale
                     y = (road_y + self._extra_y) * self._scale
                     colour = DESTINATION_COLOURS[DESTINATIONS[direction][car.movement]]
-                    self.create_oval(x - radius, y - radius, x + radius, y + radius,
-                                     fill=colour, outline="#142b3b", tags="car")
+                    bounds = (x - radius, y - radius, x + radius, y + radius)
+                    if item_index < len(self._car_items):
+                        item, previous_colour = self._car_items[item_index]
+                        self.coords(item, *bounds)
+                        if colour != previous_colour:
+                            self.itemconfigure(item, fill=colour)
+                            self._car_items[item_index] = (item, colour)
+                    else:
+                        item = self.create_oval(*bounds, fill=colour, outline="#142b3b", tags="car")
+                        self._car_items.append((item, colour))
+                    item_index += 1
+        for item, _ in self._car_items[item_index:]:
+            self.delete(item)
+        del self._car_items[item_index:]
         self.tag_raise("signal_overlay")
+        self._paint_ambulance(second_progress)
+
+    def _paint_ambulance(self, second_progress: float) -> None:
+        if self._state is None or self._state.ambulance_distance is None:
+            if self._ambulance_items is not None:
+                self.delete("ambulance")
+                self._ambulance_items = None
+            return
+        distance = self._state.ambulance_distance
+        position = distance - SPEED_METRES_PER_SECOND * second_progress
+        if distance >= 0 and self._state.signals["north"].colour != "green":
+            position = max(0, position)
+        # Compress the upstream route to fit the map and expand the crossing.
+        road_y = (125 - 110 * position / MAX_START_DISTANCE_METRES if position >= 0
+                  else 125 - 180 * position / CLEARANCE_DISTANCE_METRES)
+        x = (455 + self._extra_x) * self._scale
+        y = (road_y + self._extra_y) * self._scale
+        half_width = max(5, 9 * self._scale)
+        half_height = max(8, 13 * self._scale)
+        bounds = (x - half_width, y - half_height, x + half_width, y + half_height)
+        if self._ambulance_items is None:
+            body = self.create_rectangle(*bounds, fill="#f8fafc", outline="#a52b43", width=2, tags="ambulance")
+            cross = self.create_text(x, y, text="+", fill="#a52b43",
+                                     font=(FONT, max(9, round(15 * self._scale)), "bold"), tags="ambulance")
+            self._ambulance_items = (body, cross)
+        else:
+            body, cross = self._ambulance_items
+            self.coords(body, *bounds)
+            self.coords(cross, x, y)
+        self.tag_raise("ambulance")
 
     def show_state(self, state: IntersectionState) -> None:
         self._state = state
@@ -426,7 +484,7 @@ class IntersectionCanvas(tk.Canvas):
             self.itemconfigure(red, fill=RED if colour == "red" else "#543238")
             self.itemconfigure(yellow, fill=YELLOW if colour == "yellow" else "#594c2f")
             self.itemconfigure(green, fill=GREEN if colour == "green" else "#264a3d")
-            self.itemconfigure(digits, text=str(signal.countdown) if signal else "",
+            self.itemconfigure(digits, text=str(signal.countdown) if signal and signal.countdown is not None else "",
                                fill=SIGNAL_COLOURS.get(colour, MUTED))
 
 
@@ -538,6 +596,14 @@ class TrafficSimulator(ttk.Frame):
         self.next_cycle_button = ttk.Button(sidebar, text="+ Next cycle", style="Action.TButton", state="disabled",
                                             command=lambda: self._seek(self._cycle_length))
         self.next_cycle_button.pack(side="bottom", fill="x")
+        self.ambulance_button = ttk.Button(sidebar, text="Ambulance demo", style="Action.TButton",
+                                            command=self._start_ambulance)
+        self.ambulance_button.pack(side="bottom", fill="x", pady=(4, 0))
+        self._radius = tk.StringVar(self, "500 m")
+        self.radius_dropdown = ttk.Combobox(sidebar, textvariable=self._radius, state="readonly", width=9,
+                                           values=tuple(f"{radius} m" for radius in DETECTION_RADII))
+        self.radius_dropdown.pack(side="bottom", fill="x")
+        tk.Label(sidebar, text="Detection radius", bg=PANEL, fg=MUTED, font=(FONT, 9)).pack(side="bottom")
         tk.Label(sidebar, text="Cycle", bg=PANEL, fg=TEXT, font=(FONT, 15, "bold")).pack(anchor="w")
         tk.Label(sidebar, textvariable=self._progress, bg=PANEL, fg=MUTED, font=(FONT, 11)).pack(anchor="w")
         self.slider = tk.Canvas(sidebar, width=128, height=1, bg=PANEL, highlightthickness=0,
@@ -633,10 +699,20 @@ class TrafficSimulator(ttk.Frame):
             for direction, signal in state.signals.items()
         }
 
+    def _start_ambulance(self) -> None:
+        if self._controller is None:
+            self.start()
+            if self._controller is None:
+                return
+        self._dragging = False
+        state = self._controller.start_ambulance_demo(int(self._radius.get().split()[0]))
+        self._display(state)
+        self.canvas.paint_cars(self._second_progress)
+
     def _draw_markers(self, event=None) -> None:
         track = self.slider
         track.delete("all")
-        if not self._green_starts:
+        if not self._green_starts or self._state.ambulance_stage:
             return
         bottom = max(19, track.winfo_height() - 18)
         step = (bottom - 18) / (self._cycle_length - 1)
@@ -666,7 +742,7 @@ class TrafficSimulator(ttk.Frame):
         self._seek(round(fraction * (self._cycle_length - 1)))
 
     def _begin_drag(self, event) -> None:
-        if self._controller is None:
+        if self._controller is None or self._state.ambulance_stage:
             return
         self.slider.focus_set()
         if event.x >= 34:
@@ -686,7 +762,7 @@ class TrafficSimulator(ttk.Frame):
 
     def _seek(self, value) -> None:
         target = int(value)
-        if self._controller is None or target == self._position:
+        if self._controller is None or self._state.ambulance_stage or target == self._position:
             return
         start = self._controller.snapshot().cycle_started_at
         self._controller = TrafficController(start, self._history)
@@ -715,32 +791,47 @@ class TrafficSimulator(ttk.Frame):
         # Keep the window responsive if the computer was suspended between frames.
         elapsed = min(now - self._last_frame, 1.0)
         self._last_frame = now
+        if self._state.ambulance_stage:
+            elapsed *= AMBULANCE_REPLAY_SPEED
         until_next_second = 1 - self._second_progress
-        if elapsed >= until_next_second:
+        while elapsed >= until_next_second:
             self.canvas.advance_traffic(until_next_second, self._state)
+            replaying = bool(self._state.ambulance_stage)
             state = self._controller.advance()
-            if state.cycle_started_at != self._state.cycle_started_at:
-                self._begin_cycle(state)
-            elif self._position + 1 < len(self._checkpoints):
-                self.canvas._traffic = deepcopy(self._checkpoints[self._position + 1])
-            else:
-                self._checkpoints.append(deepcopy(self.canvas._traffic))
+            if not state.ambulance_stage:
+                if state.cycle_started_at != self._state.cycle_started_at or self._state.ambulance_stage:
+                    self._begin_cycle(state)
+                elif self._position + 1 < len(self._checkpoints):
+                    self.canvas._traffic = deepcopy(self._checkpoints[self._position + 1])
+                else:
+                    self._checkpoints.append(deepcopy(self.canvas._traffic))
             self._display(state)
             elapsed -= until_next_second
+            if replaying and not state.ambulance_stage:
+                elapsed /= AMBULANCE_REPLAY_SPEED
             self._second_progress = 0.0
+            until_next_second = 1.0
 
         self.canvas.advance_traffic(elapsed, self._state)
         self._second_progress += elapsed
-        self.canvas.paint_cars()
-        self._timer = self.after(FRAME_MS, self._tick)
+        self.canvas.paint_cars(self._second_progress)
+        frame_ms = REPLAY_FRAME_MS if self._state.ambulance_stage else FRAME_MS
+        self._timer = self.after(frame_ms, self._tick)
 
     def _display(self, state: IntersectionState) -> None:
         self._state = state
         self._position = int((state.simulated_time - state.cycle_started_at).total_seconds())
-        self._progress.set(f"{self._position} / {self._cycle_length} s")
+        replaying = bool(state.ambulance_stage)
+        self._progress.set(f"GPS replay · {AMBULANCE_REPLAY_SPEED}×" if replaying
+                           else f"{self._position} / {self._cycle_length} s")
+        self.ambulance_button.configure(text="Demo running" if replaying else "Ambulance demo",
+                                        state="disabled" if replaying else "normal")
+        self.radius_dropdown.configure(state="disabled" if replaying else "readonly")
+        self.next_cycle_button.configure(state="normal" if self._controller and not replaying else "disabled")
         self._clock.set(state.simulated_time.strftime("%a %d %b %H:%M:%S"))
-        self._traffic_pattern.set(state.traffic_context)
-        self._reason.set(state.timing_explanation)
+        self._traffic_pattern.set("Ambulance GPS replay" if replaying else state.traffic_context)
+        result = self._controller.ambulance_result if self._controller else ""
+        self._reason.set(result or state.timing_explanation)
         self._draw_markers()
         self.canvas.show_state(state)
 

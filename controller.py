@@ -1,17 +1,20 @@
 """Run the four-way signal simulation independently of any GUI."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from operator import index
+from math import ceil
 from typing import Literal
 
 from traffic_data import DIRECTIONS, RouteRates, TrafficHistory, destination_totals, zone_name
+from ambulance_tracker import AmbulanceReplay, DETECTION_RADII, SPEED_METRES_PER_SECOND
 
 
 MIN_GREEN_SECONDS = 15
 MODERATE_GREEN_SECONDS = 30
 MAX_GREEN_SECONDS = 40
 YELLOW_SECONDS = 3
+DEMO_CLEARANCE_SECONDS = 2
 MODERATE_ARRIVALS = 10  # Cars per minute on the busiest approach.
 HEAVY_ARRIVALS = 25
 
@@ -21,7 +24,7 @@ class SignalState:
     """Countdown in seconds, with total and signal-controlled arrivals per minute."""
 
     colour: Literal["red", "yellow", "green"]
-    countdown: int
+    countdown: int | None
     expected_arrivals: float
     green_duration: int
     controlled_arrivals: float = 0
@@ -37,6 +40,8 @@ class IntersectionState:
     traffic_context: str = ""
     timing_explanation: str = ""
     routes: dict[str, RouteRates] = field(default_factory=dict)
+    ambulance_stage: str = ""
+    ambulance_distance: float | None = None
 
 
 @dataclass(frozen=True)
@@ -71,6 +76,79 @@ class TrafficController:
         self._now = start_time
         self._cycle = self._plan_cycle(start_time)
         self._preview: _Cycle | None = None
+        self._ambulance: AmbulanceReplay | None = None
+        self._ambulance_stage = ""
+        self._clearance_signal: str | None = None
+        self._stage_remaining = 0
+        self.ambulance_result = ""
+
+    def start_ambulance_demo(self, radius_metres: int) -> IntersectionState:
+        if radius_metres not in DETECTION_RADII:
+            raise ValueError("Choose a 500 m or 1000 m detection radius.")
+        if self._ambulance is None:
+            self._ambulance = AmbulanceReplay(radius_metres)
+            self._ambulance_stage = "approaching"
+            self.ambulance_result = ""
+        return self.snapshot()
+
+    def _begin_preemption(self, state: IntersectionState) -> None:
+        if state.signals["north"].colour == "green":
+            self._ambulance_stage = "priority"
+            return
+        for direction, signal in state.signals.items():
+            if signal.colour in ("green", "yellow"):
+                self._clearance_signal = direction
+                self._ambulance_stage = "entry_yellow"
+                self._stage_remaining = YELLOW_SECONDS if signal.colour == "green" else signal.countdown
+                return
+        self._ambulance_stage = "entry_clearance"
+        self._stage_remaining = DEMO_CLEARANCE_SECONDS
+
+    def _advance_ambulance(self) -> None:
+        ambulance = self._ambulance
+        stage = self._ambulance_stage
+        if stage == "approaching":
+            state = self._normal_snapshot()
+            ambulance.advance(state.signals["north"].colour == "green")
+            # An alert on the last yellow second must not open the next normal phase.
+            if ambulance.detected and any(s.colour == "yellow" and s.countdown == 1
+                                         for s in state.signals.values()):
+                self._now += timedelta(seconds=1)
+                self._ambulance_stage = "entry_clearance"
+                self._stage_remaining = DEMO_CLEARANCE_SECONDS
+            else:
+                self._advance_normal(self._now + timedelta(seconds=1))
+                if ambulance.detected:
+                    self._begin_preemption(self._normal_snapshot())
+            return
+
+        self._now += timedelta(seconds=1)
+        if stage == "priority":
+            ambulance.advance(north_green=True)
+            if ambulance.cleared:
+                self._ambulance_stage = "exit_yellow"
+                self._stage_remaining = YELLOW_SECONDS
+            return
+
+        if stage.startswith("entry_"):
+            ambulance.advance(north_green=False)
+        self._stage_remaining -= 1
+        if self._stage_remaining:
+            return
+        if stage == "entry_yellow":
+            self._ambulance_stage = "entry_clearance"
+            self._stage_remaining = DEMO_CLEARANCE_SECONDS
+        elif stage == "entry_clearance":
+            self._ambulance_stage = "priority"
+        elif stage == "exit_yellow":
+            self._ambulance_stage = "exit_clearance"
+            self._stage_remaining = DEMO_CLEARANCE_SECONDS
+        else:
+            self.ambulance_result = f"Ambulance cleared · {ambulance.waited_seconds} s stopped at the line"
+            self._ambulance = None
+            self._ambulance_stage = ""
+            self._cycle = self._plan_cycle(self._now)
+            self._preview = None
 
     def _plan_cycle(self, starts_at: datetime) -> _Cycle:
         average = self._history.lookup(starts_at)
@@ -134,6 +212,36 @@ class TrafficController:
 
     def snapshot(self) -> IntersectionState:
         """Return all four signal states without advancing the clock."""
+        state = self._normal_snapshot()
+        ambulance = self._ambulance
+        if ambulance is None:
+            return state
+
+        stage = self._ambulance_stage
+        distance = ambulance.distance_metres
+        signals = state.signals
+        if stage != "approaching":
+            signals = {direction: replace(signal, colour="red", countdown=None)
+                       for direction, signal in signals.items()}
+            if stage == "priority":
+                signals["north"] = replace(signals["north"], colour="green")
+            elif stage.endswith("yellow"):
+                direction = self._clearance_signal if stage == "entry_yellow" else "north"
+                signals[direction] = replace(signals[direction], colour="yellow", countdown=self._stage_remaining)
+        if stage.startswith("exit_"):
+            status = "Ambulance clear · restoring normal signals"
+        elif distance < 0:
+            status = "Ambulance crossing · north green held"
+        elif distance == 0 and stage != "priority":
+            status = "Ambulance waiting at the stop line"
+        else:
+            label = {"approaching": "Ambulance approaching", "priority": "North green held"}.get(
+                stage, "Clearing the intersection")
+            status = f"{label} · {round(distance)} m north · ETA {ceil(distance / SPEED_METRES_PER_SECOND)} s"
+        return replace(state, signals=signals, timing_explanation=status, ambulance_stage=stage,
+                       ambulance_distance=None if ambulance.cleared else distance)
+
+    def _normal_snapshot(self) -> IntersectionState:
         signals = {}
         for direction, phase in self._cycle.phases.items():
             if self._now < phase.starts_at:
@@ -171,10 +279,16 @@ class TrafficController:
             raise ValueError("seconds must be nonnegative")
 
         target = self._now + timedelta(seconds=seconds)
+        while self._ambulance is not None and self._now < target:
+            self._advance_ambulance()
+        if self._ambulance is None:
+            self._advance_normal(target)
+        return self.snapshot()
+
+    def _advance_normal(self, target: datetime) -> None:
         while target >= self._cycle.ends_at:
             self._cycle = self._next_cycle()
             self._preview = None
             self._now = self._cycle.starts_at
 
         self._now = target
-        return self.snapshot()
