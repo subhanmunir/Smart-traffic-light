@@ -1,6 +1,6 @@
-# Smart Traffic Signal Simulator
+# Smart Flow
 
-[Run the live demo](https://subhanmunir.github.io/Smart-Flow/) on GitHub Pages. No installation is required.
+[Run the live demo](https://subhanmunir.github.io/SmartFlow/) on GitHub Pages. No installation is required.
 
 ## Project overview
 
@@ -21,7 +21,7 @@ The ambulance demo shows how the signals respond to an emergency vehicle approac
 
 ### Browser
 
-Open the [live demo](https://subhanmunir.github.io/Smart-Flow/) in a web browser and follow the example below.
+Open the [live demo](https://subhanmunir.github.io/SmartFlow/) in a web browser and follow the example below.
 
 ### Python desktop app
 
