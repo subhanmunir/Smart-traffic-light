@@ -517,7 +517,7 @@ class TrafficSimulator(ttk.Frame):
         self._timer: str | None = None
         self._last_frame = self._second_progress = 0.0
 
-        root.title("Traffic Signal Simulator")
+        root.title("Smart Flow")
         root.configure(background=BACKGROUND)
         root.geometry("1080x690")
         root.minsize(720, 640)
@@ -558,7 +558,7 @@ class TrafficSimulator(ttk.Frame):
         header = tk.Frame(self, background=BACKGROUND)
         header.pack(fill="x")
         self._clock = tk.StringVar(self, "--:--:--")
-        self._traffic_pattern = tk.StringVar(self, "Traffic simulator")
+        self._traffic_pattern = tk.StringVar(self, "Smart Flow")
         self._reason = tk.StringVar(self, "Choose a date and time, then press Start.")
         icon = tk.Canvas(header, width=42, height=42, bg=BACKGROUND, highlightthickness=0)
         icon.pack(side="left", padx=(0, 10))
@@ -885,7 +885,7 @@ def main() -> None:
     try:
         TrafficSimulator(root)
     except (OSError, ValueError, KeyError) as error:
-        messagebox.showerror("Traffic Signal Simulator", f"Could not load traffic data.\n\n{error}", parent=root)
+        messagebox.showerror("Smart Flow", f"Could not load traffic data.\n\n{error}", parent=root)
         root.destroy()
         return
     root.mainloop()
