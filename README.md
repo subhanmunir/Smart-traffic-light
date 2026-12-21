@@ -4,6 +4,8 @@ An ICT project that simulates traffic at a four-way intersection. The Python des
 
 ## Browser version
 
+[Launch the simulator](https://subhanmunir.github.io/Smart-Flow/) on GitHub Pages. The browser version is hosted there and requires no installation.
+
 The browser version reproduces the desktop map, signal heads, district cards, cycle slider, presentation mode, and ambulance demo. It uses the same CSV, timing rules, vehicle movement model, and seeded starting traffic. The site runs entirely in the browser with no backend, packages to install, or external requests.
 
 To preview it locally, run this from the repository root:
@@ -19,7 +21,7 @@ Open [localhost:8000](http://localhost:8000).
 1. Push the project changes to the repository's default branch.
 2. Open **Settings → Pages** and choose **GitHub Actions** as the publishing source.
 3. Open **Actions → Publish browser simulator**, choose **Run workflow**, and select the default branch.
-4. After the workflow succeeds, copy the URL from the **github-pages** deployment. For the current repository, the default address is `https://subhanmunir.github.io/Smart-traffic-light/`.
+4. After the workflow succeeds, open the URL shown in the **github-pages** deployment to check the live site.
 
 The workflow publishes the browser app and synthetic CSV. See the [GitHub Pages workflow guide](https://docs.github.com/en/pages/getting-started-with-github-pages/using-custom-workflows-with-github-pages).
 
