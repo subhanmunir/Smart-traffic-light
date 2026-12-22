@@ -122,7 +122,9 @@ export class Road {
     const gapBehind = gapAhead + max * (seconds + before / min);
     const clear = !hold && this.approaches[receiving].lanes[receivingIndex].cars.every(car =>
       car.movement !== 1 || car.p - mergePosition <= -gapBehind || car.p - mergePosition >= gapAhead);
-    return {separate: start + 45, stop: merge - before, clear};
+    // The slip lane starts diverging before the stop-line queue. Use the
+    // fork entry, not the fully separated curve, to release turning cars.
+    return {separate: start + 30, stop: merge - before, clear};
   }
 
   advance(seconds, rates, signals, hold) {
