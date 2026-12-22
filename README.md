@@ -14,8 +14,16 @@ The ambulance demo shows how the signals respond to an emergency vehicle approac
 | --- | --- |
 | Python and Tkinter | Signal timing, vehicle movement and the desktop interface |
 | HTML, CSS and JavaScript | Browser interface, simulation and animation |
-| CSV | Stores 43,200 one-minute traffic records in [traffic_data.csv](traffic_data.csv) |
+| CSV | Stores 43,200 one-minute traffic records in [traffic_data.csv](SmartFlow/frontend/traffic_data.csv) |
 | GitHub Pages | Hosts the browser version |
+
+## Project structure
+
+- `SmartFlow/backend/`: Python desktop application, traffic controller, traffic physics, data processing and scene exporter.
+- `SmartFlow/frontend/`: standalone browser interface and simulation, exported scene and shared traffic CSV. The Python application reads the same CSV.
+- `.github/workflows/`: GitHub Pages deployment workflow.
+
+The backend folder contains the Python implementation, not a web server. The browser version runs independently.
 
 ## Setup and run instructions
 
@@ -27,10 +35,10 @@ Open the [live demo](https://subhanmunir.github.io/SmartFlow/) in a web browser 
 
 1. Install Python 3.10 or newer with Tkinter. No third-party packages are required.
 2. Download the repository using **Code > Download ZIP** and extract it.
-3. Open a terminal in the extracted folder containing `app.py` and `traffic_data.csv`. Run the following command.
+3. Open a terminal at the repository root and run the following command.
 
    ```bash
-   python app.py
+   python SmartFlow/backend/app.py
    ```
 
 ### Try a morning rush hour

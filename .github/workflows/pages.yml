@@ -25,9 +25,9 @@ jobs:
       - uses: actions/configure-pages@v5
       - name: Assemble the browser site
         run: |
-          mkdir -p _site/web
-          cp index.html traffic_data.csv _site/
-          cp web/app.mjs web/road.mjs web/simulation.mjs web/style.css web/scene.json _site/web/
+          mkdir -p _site
+          cp SmartFlow/frontend/index.html SmartFlow/frontend/traffic_data.csv _site/
+          cp SmartFlow/frontend/{app.mjs,road.mjs,simulation.mjs,style.css,scene.json} _site/
       - uses: actions/upload-pages-artifact@v4
         with:
           path: _site

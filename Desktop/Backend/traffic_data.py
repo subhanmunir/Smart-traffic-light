@@ -17,7 +17,7 @@ TRAFFIC_ZONES = {
     "south": "Main Highway",
     "west": "Residential Area",
 }
-DEFAULT_CSV = Path(__file__).resolve().with_name("traffic_data.csv")
+DEFAULT_CSV = Path(__file__).resolve().parents[1] / "frontend" / "traffic_data.csv"
 DEFAULT_START_DATE = date(2026, 11, 2)
 DEFAULT_SEED = 42
 DAYS = 30
