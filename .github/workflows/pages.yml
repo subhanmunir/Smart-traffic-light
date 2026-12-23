@@ -1,6 +1,13 @@
 name: Publish browser simulator
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - "Web/**"
+      - "Data/traffic_data.csv"
+      - "index.html"
+      - ".github/workflows/pages.yml"
   workflow_dispatch:
 
 permissions:
@@ -25,9 +32,11 @@ jobs:
       - uses: actions/configure-pages@v5
       - name: Assemble the browser site
         run: |
-          mkdir -p _site
-          cp SmartFlow/frontend/index.html SmartFlow/frontend/traffic_data.csv _site/
-          cp SmartFlow/frontend/{app.mjs,road.mjs,simulation.mjs,style.css,scene.json} _site/
+          mkdir -p _site/Data
+          cp index.html _site/
+          cp -r Web _site/Web
+          cp Data/traffic_data.csv _site/Data/
+          touch _site/.nojekyll
       - uses: actions/upload-pages-artifact@v4
         with:
           path: _site
